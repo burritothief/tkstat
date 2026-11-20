@@ -416,86 +416,157 @@ fn parse_openai_row(line: &str) -> Result<(String, Vec<Option<f64>>)> {
     Ok((model_id, values))
 }
 
+/// Input, cached-input and output header names for each OpenAI standard table
+/// layout. Flagship tables split rates by context length. The table of older
+/// models has one rate per category.
+const OPENAI_RATE_HEADERS: [[&str; 3]; 2] = [
+    [
+        "Short context input",
+        "Short context cached input",
+        "Short context output",
+    ],
+    ["Input", "Cached input", "Output"],
+];
+
+/// Positions of the rate columns that tkstat reads from one OpenAI table.
+#[derive(Debug, Clone, Copy)]
+struct OpenAiRateColumns {
+    width: usize,
+    input: usize,
+    cached_input: usize,
+    output: usize,
+}
+
+impl OpenAiRateColumns {
+    /// Find rate columns by exact header name, not by position. OpenAI has
+    /// reordered columns and split cache writes into 30-minute and 12-hour
+    /// columns, so a position has no stable meaning.
+    fn from_header(header: &[String]) -> Result<Self> {
+        let columns = || header.join(" | ");
+        if header.first().map(String::as_str) != Some("Model") {
+            bail!(
+                "OpenAI standard pricing table does not start with a Model column: {}",
+                columns()
+            );
+        }
+        let [input, cached_input, output] = OPENAI_RATE_HEADERS
+            .iter()
+            .find(|names| header.iter().any(|cell| cell == names[0]))
+            .ok_or_else(|| {
+                anyhow!(
+                    "OpenAI standard pricing table has unexpected columns: {}",
+                    columns()
+                )
+            })?;
+        let position = |name: &str| -> Result<usize> {
+            let mut positions = header
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| *cell == name)
+                .map(|(index, _)| index);
+            match (positions.next(), positions.next()) {
+                (Some(index), None) => Ok(index),
+                _ => bail!(
+                    "OpenAI standard pricing table needs exactly one '{name}' column: {}",
+                    columns()
+                ),
+            }
+        };
+        Ok(Self {
+            width: header.len(),
+            input: position(input)?,
+            cached_input: position(cached_input)?,
+            output: position(output)?,
+        })
+    }
+}
+
 fn parse_openai_markdown_pricing(
     pricing: &str,
     effective_from: DateTime<Utc>,
     source: &str,
 ) -> Result<Vec<PricingInterval>> {
+    // The Standard section can hold more than one table. It ends at the next
+    // heading, so Batch, Flex, Fast and Ultrafast rates are never read as
+    // standard rates.
     let mut lines = pricing
         .lines()
         .skip_while(|line| line.trim() != "### Standard pricing data")
         .skip(1)
-        .skip_while(|line| line.trim().is_empty());
-    let header = markdown_cells(lines.next().unwrap_or_default());
-    let expected = [
-        "Model",
-        "Short context input",
-        "Short context cached input",
-        "Short context cache writes",
-        "Short context output",
-        "Long context input",
-        "Long context cached input",
-        "Long context cache writes",
-        "Long context output",
-    ];
-    if header != expected {
-        bail!("OpenAI standard pricing table has unexpected columns");
-    }
-    let separator = markdown_cells(lines.next().unwrap_or_default());
-    if separator.len() != expected.len()
-        || separator.iter().any(|cell| {
-            cell.trim_matches(':').len() < 3
-                || !cell.trim_matches(':').bytes().all(|byte| byte == b'-')
-        })
-    {
-        bail!("OpenAI standard pricing table lacks a Markdown separator");
-    }
+        .take_while(|line| !line.trim_start().starts_with('#'))
+        .peekable();
     let mut intervals = Vec::new();
-    for line in lines.take_while(|line| line.trim_start().starts_with('|')) {
-        let cells = markdown_cells(line);
-        if cells.len() != expected.len() {
-            bail!(
-                "OpenAI standard pricing row has {} columns; expected {}",
-                cells.len(),
-                expected.len()
-            );
+    let mut model_ids = HashSet::new();
+    while let Some(header) = lines.next() {
+        if !is_markdown_row(header) {
+            continue;
         }
-        let model_id = cells[0].split(" (").next().unwrap_or_default().trim();
-        if model_id.is_empty() {
-            bail!("OpenAI pricing row has an empty model id");
+        let columns = OpenAiRateColumns::from_header(&markdown_cells(header))?;
+        let separator = markdown_cells(lines.next().unwrap_or_default());
+        if separator.len() != columns.width
+            || separator.iter().any(|cell| {
+                cell.trim_matches(':').len() < 3
+                    || !cell.trim_matches(':').bytes().all(|byte| byte == b'-')
+            })
+        {
+            bail!("OpenAI standard pricing table lacks a Markdown separator");
         }
-        // Codex usage currently carries no context-pricing dimension. Preserve
-        // the existing base-rate estimate; never mistake long-context output or
-        // cache-write prices for the short-context output price.
-        for (category, column) in [
-            (TokenCategory::Input, 1),
-            (TokenCategory::CachedInput, 2),
-            (TokenCategory::Output, 4),
-            (TokenCategory::ReasoningOutput, 4),
-        ] {
-            if category == TokenCategory::CachedInput && cells[column] == "-" {
-                continue;
+        while let Some(line) = lines.next_if(|line| is_markdown_row(line)) {
+            let cells = markdown_cells(line);
+            if cells.len() != columns.width {
+                bail!(
+                    "OpenAI standard pricing row has {} columns; expected {}",
+                    cells.len(),
+                    columns.width
+                );
             }
-            let row = interval(
-                ProviderId::Codex,
-                model_id,
-                category,
-                parse_mtok_rate(&cells[column])?,
-                PricingDimensions {
-                    processing_mode: Some("standard".into()),
-                    ..Default::default()
-                },
-                effective_from,
-                source,
-            );
-            crate::db::pricing::validate_interval(&row)?;
-            intervals.push(row);
+            let model_id = cells[0].split(" (").next().unwrap_or_default().trim();
+            if model_id.is_empty() {
+                bail!("OpenAI pricing row has an empty model id");
+            }
+            // Two rows for one model would make the refreshed rate depend on
+            // row order.
+            if !model_ids.insert(model_id.to_owned()) {
+                bail!("OpenAI standard pricing lists model {model_id} more than once");
+            }
+            // Codex usage currently carries no context-pricing dimension.
+            // Preserve the existing base-rate estimate; never mistake
+            // long-context output or cache-write prices for the short-context
+            // output price.
+            for (category, column) in [
+                (TokenCategory::Input, columns.input),
+                (TokenCategory::CachedInput, columns.cached_input),
+                (TokenCategory::Output, columns.output),
+                (TokenCategory::ReasoningOutput, columns.output),
+            ] {
+                if category == TokenCategory::CachedInput && cells[column] == "-" {
+                    continue;
+                }
+                let row = interval(
+                    ProviderId::Codex,
+                    model_id,
+                    category,
+                    parse_mtok_rate(&cells[column])?,
+                    PricingDimensions {
+                        processing_mode: Some("standard".into()),
+                        ..Default::default()
+                    },
+                    effective_from,
+                    source,
+                );
+                crate::db::pricing::validate_interval(&row)?;
+                intervals.push(row);
+            }
         }
     }
     if intervals.is_empty() {
         bail!("OpenAI pricing document contained no standard text-token rows");
     }
     Ok(intervals)
+}
+
+fn is_markdown_row(line: &str) -> bool {
+    line.trim_start().starts_with('|')
 }
 
 fn interval(
@@ -726,21 +797,42 @@ rows={[
 | gpt-6-astra | $5.00 | $0.50 | $25.00 |
 "#;
 
-    #[test]
-    fn parses_openai_markdown_short_context_columns_only() {
-        let snapshot = LivePricing::from_openai_document(
-            OPENAI_MARKDOWN,
-            NaiveDate::from_ymd_opt(2026, 9, 10).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(snapshot.intervals().len(), 19);
-        for (model, input, cached, output) in [
-            ("gpt-6-astra", 10.0, Some(1.0), 50.0),
-            ("gpt-6.1-sol", 2.0, Some(0.1), 10.0),
-            ("gpt-5.6-sol", 4.0, Some(0.4), 20.0),
-            ("gpt-5.4-pro", 30.0, None, 180.0),
-            ("gpt-5.4-mini", 0.75, Some(0.075), 4.5),
-        ] {
+    /// Current layout: output precedes cached input, cache writes have
+    /// 30-minute and 12-hour columns, and older models are in a second table in
+    /// the same Standard section.
+    const OPENAI_MARKDOWN_SPLIT_CACHE_WRITES: &str = r#"
+# Pricing
+### Standard pricing data
+
+| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gpt-6.2-astra | $8.00 | $40.00 | $0.40 | $10.00 | $20.00 | $16.00 | $60.00 | $0.80 | $20.00 | $40.00 |
+| gpt-6.2-sol | $2.00 | $10.00 | $0.10 | $2.50 | $5.00 | $4.00 | $15.00 | $0.20 | $5.00 | $10.00 |
+| gpt-5.4 (<272K context length) | $2.50 | $15.00 | $0.25 | - | - | $5.00 | $22.50 | $0.50 | - | - |
+| gpt-5.4-pro (<272K context length) | $30.00 | $180.00 | - | - | - | $60.00 | $270.00 | - | - | - |
+
+| Model | Input | Output | Cached input |
+| --- | --- | --- | --- |
+| gpt-5.4-mini | $0.75 | $4.50 | $0.075 |
+| gpt-5.2-pro | $21.00 | $168.00 | - |
+
+Batch
+
+### Batch pricing data
+
+| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gpt-6.2-sol | $1.00 | $5.00 | $0.05 | $1.25 | $2.50 | $2.00 | $7.50 | $0.10 | $2.50 | $5.00 |
+| gpt-6-luna | $0.05 | $0.25 | $0.005 | $0.0625 | $0.125 | $0.10 | $0.375 | $0.01 | $0.125 | $0.25 |
+"#;
+
+    /// Assert standard `(model, input, cached input, output)` rates. Reasoning
+    /// output uses the output rate.
+    fn assert_openai_standard_rates(
+        snapshot: &PricingSnapshot,
+        expected: &[(&str, f64, Option<f64>, f64)],
+    ) {
+        for &(model, input, cached, output) in expected {
             for (category, rate) in [
                 (TokenCategory::Input, Some(input)),
                 (TokenCategory::CachedInput, cached),
@@ -751,7 +843,11 @@ rows={[
                     .intervals()
                     .iter()
                     .find(|row| row.model_id == model && row.token_category == category);
-                assert_eq!(row.map(|row| row.rate_per_1m_tokens), rate);
+                assert_eq!(
+                    row.map(|row| row.rate_per_1m_tokens),
+                    rate,
+                    "{model} {category}"
+                );
             }
         }
         assert!(
@@ -760,6 +856,138 @@ rows={[
                 .iter()
                 .all(|row| row.dimensions.processing_mode.as_deref() == Some("standard"))
         );
+    }
+
+    #[test]
+    fn parses_openai_markdown_short_context_columns_only() {
+        let snapshot = LivePricing::from_openai_document(
+            OPENAI_MARKDOWN,
+            NaiveDate::from_ymd_opt(2026, 9, 10).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(snapshot.intervals().len(), 19);
+        assert_openai_standard_rates(
+            &snapshot,
+            &[
+                ("gpt-6-astra", 10.0, Some(1.0), 50.0),
+                ("gpt-6.1-sol", 2.0, Some(0.1), 10.0),
+                ("gpt-5.6-sol", 4.0, Some(0.4), 20.0),
+                ("gpt-5.4-pro", 30.0, None, 180.0),
+                ("gpt-5.4-mini", 0.75, Some(0.075), 4.5),
+            ],
+        );
+    }
+
+    #[test]
+    fn parses_openai_markdown_rate_columns_by_header_name() {
+        let snapshot = LivePricing::from_openai_document(
+            OPENAI_MARKDOWN_SPLIT_CACHE_WRITES,
+            NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(snapshot.intervals().len(), 22);
+        assert_openai_standard_rates(
+            &snapshot,
+            &[
+                ("gpt-6.2-astra", 8.0, Some(0.4), 40.0),
+                ("gpt-6.2-sol", 2.0, Some(0.1), 10.0),
+                ("gpt-5.4", 2.5, Some(0.25), 15.0),
+                ("gpt-5.4-pro", 30.0, None, 180.0),
+                ("gpt-5.4-mini", 0.75, Some(0.075), 4.5),
+                ("gpt-5.2-pro", 21.0, None, 168.0),
+            ],
+        );
+        assert!(
+            !snapshot
+                .intervals()
+                .iter()
+                .any(|row| row.model_id == "gpt-6-luna"),
+            "Batch rows must not supply standard rates"
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_unknown_openai_markdown_tables() {
+        let pricing = OPENAI_MARKDOWN_SPLIT_CACHE_WRITES;
+        let flat_header = "| Model | Input | Output | Cached input |";
+        for (pricing, expected) in [
+            (
+                pricing.replace("| gpt-5.2-pro |", "| gpt-6.2-sol |"),
+                "lists model gpt-6.2-sol more than once",
+            ),
+            (
+                pricing.replacen("Short context 30m write", "Short context output", 1),
+                "exactly one 'Short context output' column",
+            ),
+            (
+                pricing.replace(flat_header, "| Model | Input | Output | Cached |"),
+                "exactly one 'Cached input' column",
+            ),
+            (
+                pricing.replace(flat_header, "| Model | Price | Unit | Note |"),
+                "unexpected columns: Model | Price | Unit | Note",
+            ),
+            (
+                pricing.replace(flat_header, "| Name | Input | Output | Cached input |"),
+                "does not start with a Model column",
+            ),
+        ] {
+            let err = LivePricing::from_openai_document(
+                &pricing,
+                NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(),
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn refresh_from_split_cache_write_layout_prices_new_model_usage() {
+        let db = Database::open_in_memory().unwrap();
+        let usage = TokenRecord {
+            provider: ProviderId::Codex,
+            request_id: "gpt-6-2-sol-request".into(),
+            session_id: "gpt-6-2-sol-session".into(),
+            uuid: "gpt-6-2-sol-request".into(),
+            timestamp: "2026-11-19T01:14:33.044Z".parse().unwrap(),
+            model: ModelFamily::Unknown,
+            model_id: "gpt-6.2-sol".into(),
+            input_tokens: 2_000_000,
+            output_tokens: 1_000_000,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            cached_input_tokens: 1_000_000,
+            reasoning_output_tokens: 200_000,
+            cache_creation_5m_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            service_tier: None,
+            speed: None,
+            region: None,
+            processing_mode: Some("standard".into()),
+            cost_usd: 0.0,
+            project: "test".into(),
+            source_file: "/tmp/gpt-6-2-sol.jsonl".into(),
+            is_subagent: false,
+        };
+        db.insert_records(std::slice::from_ref(&usage)).unwrap();
+        assert!(crate::db::pricing::calculate_record_cost(db.conn(), &usage).is_err());
+
+        // The retrieval date is after the usage. Backdating must cover it.
+        let snapshot = LivePricing::from_openai_document(
+            OPENAI_MARKDOWN_SPLIT_CACHE_WRITES,
+            NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(),
+        )
+        .unwrap()
+        .cover_unpriced_observed_usage(db.conn())
+        .unwrap();
+        db.refresh_pricing(&snapshot).unwrap();
+
+        // 1M uncached input at $2, 1M cached input at $0.10 and 1M output at
+        // $10. Reasoning tokens are part of output.
+        let cost = crate::db::pricing::calculate_record_cost(db.conn(), &usage).unwrap();
+        assert!((cost - 12.1).abs() < 1e-9, "{cost}");
+        let summary = crate::db::query::query_summary(db.conn(), &Default::default()).unwrap();
+        assert!((summary.cost_usd - 12.1).abs() < 1e-9);
     }
 
     #[test]

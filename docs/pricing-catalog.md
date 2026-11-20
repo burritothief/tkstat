@@ -49,7 +49,13 @@ commands extend brand-new, previously unpriced exact keys to their earliest
 observed usage. Existing priced history is preserved. Older bundled snapshots
 remain dated as originally reviewed; refresh to pick up subsequent price changes.
 
-OpenAI refresh accepts the current Markdown pricing table and the earlier
-structured table. It selects standard short-context rates explicitly. Codex
-estimates currently exclude long-context premiums and separately billed cache
-writes because ingestion does not retain those billing dimensions.
+OpenAI refresh accepts the Markdown pricing tables and the earlier structured
+table. It reads every table in the "Standard pricing data" section and stops at
+the next heading, so Batch, Flex, Fast, and Ultrafast rates are never used. It
+finds the input, cached input, and output columns by exact header name, so a
+change in column order does not change the parsed rates. Refresh fails, and
+keeps the last-known-good prices, if a table lacks one of these columns, a
+column name occurs twice, or a model occurs in more than one row. Codex
+estimates currently exclude long-context premiums and separately billed 30-minute
+and 12-hour cache writes because ingestion does not retain those billing
+dimensions.
