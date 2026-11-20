@@ -995,6 +995,60 @@ fn test_seed_repairs_sonnet_5_5_haiku_5_5_and_fable_mythos_5_2_costs_for_existin
 }
 
 #[test]
+fn test_seed_repairs_gpt_6_2_and_gpt_6_family_costs_for_existing_usage() {
+    let db = Database::open_in_memory().unwrap();
+    // (model, usage timestamp after release, input, cached input, output)
+    let models = [
+        ("gpt-6.2-astra", "2026-11-19T01:14:33.044Z", 8.0, 0.4, 40.0),
+        ("gpt-6.2-sol", "2026-11-19T01:14:33.044Z", 2.0, 0.1, 10.0),
+        ("gpt-6.1-terra", "2026-10-27T12:00:00Z", 1.0, 0.05, 5.0),
+        ("gpt-6-sol", "2026-09-23T12:00:00Z", 2.0, 0.2, 10.0),
+        ("gpt-6-luna", "2026-09-23T12:00:00Z", 0.1, 0.01, 0.5),
+    ];
+    let records: Vec<_> = models
+        .iter()
+        .map(|(model, timestamp, ..)| {
+            let mut usage = record(model);
+            usage.provider = ProviderId::Codex;
+            usage.model = ModelFamily::Unknown;
+            usage.request_id = (*model).into();
+            usage.timestamp = timestamp.parse().unwrap();
+            usage.processing_mode = Some("standard".into());
+            usage.input_tokens = 2_000_000;
+            usage.cached_input_tokens = 1_000_000;
+            usage.reasoning_output_tokens = 200_000;
+            usage
+        })
+        .collect();
+    db.insert_records(&records).unwrap();
+    for usage in &records {
+        assert!(calculate_record_cost(db.conn(), usage).is_err());
+    }
+    assert!(crate::db::query::query_summary(db.conn(), &Default::default()).is_err());
+
+    db.seed_pricing().unwrap();
+    assert_eq!(db.seed_pricing().unwrap(), 0);
+    // 1M uncached input, 1M cached input and 1M output. Reasoning tokens are
+    // part of output.
+    let expected_costs: Vec<f64> = models
+        .iter()
+        .map(|(_, _, input, cached, output)| input + cached + output)
+        .collect();
+    for ((usage, expected), (model, ..)) in records.iter().zip(&expected_costs).zip(models) {
+        let cost = calculate_record_cost(db.conn(), usage).unwrap();
+        assert!((cost - expected).abs() < 1e-9, "{model}: {cost}");
+    }
+    let summary = crate::db::query::query_summary(db.conn(), &Default::default()).unwrap();
+    assert!((summary.cost_usd - expected_costs.iter().sum::<f64>()).abs() < 1e-9);
+    assert!(
+        audit_pricing(db.conn())
+            .unwrap()
+            .iter()
+            .all(|finding| finding.severity != PricingAuditSeverity::Error)
+    );
+}
+
+#[test]
 fn test_new_claude_models_price_cache_ttls_and_us_inference() {
     let db = Database::open_in_memory().unwrap();
     db.seed_pricing().unwrap();

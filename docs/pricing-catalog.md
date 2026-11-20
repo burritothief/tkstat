@@ -43,6 +43,19 @@ US inference is covered at 1.1x. Haiku 5.5 rates are for prompts up to 100,000
 tokens. Anthropic bills longer Haiku 5.5 prompts at 5x these rates. tkstat does
 not price by prompt length, so it underestimates the cost of those requests.
 
+The November 20, 2026 additions cover GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1
+Terra, GPT-6 Sol, and GPT-6 Luna. Each entry is effective from the model's
+release date in the OpenAI API changelog. Standard short-context rates per
+million tokens:
+
+| Model | Released | Input | Cached input | Output |
+| --- | --- | --- | --- | --- |
+| GPT-6.2 Astra | 2026-11-17 | $8 | $0.40 | $40 |
+| GPT-6.2 Sol | 2026-11-17 | $2 | $0.10 | $10 |
+| GPT-6.1 Terra | 2026-10-26 | $1 | $0.05 | $5 |
+| GPT-6 Sol | 2026-09-22 | $2 | $0.20 | $10 |
+| GPT-6 Luna | 2026-09-22 | $0.10 | $0.01 | $0.50 |
+
 After upgrading, run `tkstat --pricing-seed` to add bundled coverage, or
 `tkstat --pricing-refresh` to fetch current prices for both providers. Both
 commands extend brand-new, previously unpriced exact keys to their earliest

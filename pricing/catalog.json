@@ -3,6 +3,12 @@
   "notes": "Bundled offline pricing snapshot used by tkstat --pricing-seed and --pricing-refresh. Review official provider pricing before relying on historical or newly announced models.",
   "sources": [
     {
+      "id": "openai-pricing-2026-11-20",
+      "url": "https://developers.openai.com/api/docs/pricing",
+      "retrieved_at": "2026-11-20",
+      "notes": "Reviewed standard short-context input, cached input and output rates for GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Sol and GPT-6 Luna. Release dates checked against https://developers.openai.com/api/docs/changelog; GPT-6 Sol and Luna release rates match the current rates. Codex estimates exclude long-context premiums and the separately billed 30-minute and 12-hour cache writes."
+    },
+    {
       "id": "openai-pricing-2026-10-08",
       "url": "https://developers.openai.com/api/docs/pricing",
       "retrieved_at": "2026-10-08",
@@ -52,6 +58,106 @@
     }
   ],
   "entries": [
+    {
+      "provider": "codex",
+      "model_ids": ["gpt-6.2-astra"],
+      "model_aliases": [],
+      "currency": "USD",
+      "effective_from": "2026-11-17T00:00:00+00:00",
+      "effective_to": null,
+      "source": "seed:openai-pricing-2026-11-20",
+      "source_ref": "openai-pricing-2026-11-20",
+      "dimensions": {
+        "processing_mode": "standard"
+      },
+      "rates_per_1m_tokens": {
+        "input": 8.0,
+        "cached_input": 0.4,
+        "output": 40.0,
+        "reasoning_output": 40.0
+      },
+      "notes": "Standard short-context token pricing effective from release. Reasoning tokens are included in output, not charged twice."
+    },
+    {
+      "provider": "codex",
+      "model_ids": ["gpt-6.2-sol"],
+      "model_aliases": [],
+      "currency": "USD",
+      "effective_from": "2026-11-17T00:00:00+00:00",
+      "effective_to": null,
+      "source": "seed:openai-pricing-2026-11-20",
+      "source_ref": "openai-pricing-2026-11-20",
+      "dimensions": {
+        "processing_mode": "standard"
+      },
+      "rates_per_1m_tokens": {
+        "input": 2.0,
+        "cached_input": 0.1,
+        "output": 10.0,
+        "reasoning_output": 10.0
+      },
+      "notes": "Standard short-context token pricing effective from release. Reasoning tokens are included in output, not charged twice."
+    },
+    {
+      "provider": "codex",
+      "model_ids": ["gpt-6.1-terra"],
+      "model_aliases": [],
+      "currency": "USD",
+      "effective_from": "2026-10-26T00:00:00+00:00",
+      "effective_to": null,
+      "source": "seed:openai-pricing-2026-11-20",
+      "source_ref": "openai-pricing-2026-11-20",
+      "dimensions": {
+        "processing_mode": "standard"
+      },
+      "rates_per_1m_tokens": {
+        "input": 1.0,
+        "cached_input": 0.05,
+        "output": 5.0,
+        "reasoning_output": 5.0
+      },
+      "notes": "Standard short-context token pricing effective from release. Reasoning tokens are included in output, not charged twice."
+    },
+    {
+      "provider": "codex",
+      "model_ids": ["gpt-6-sol"],
+      "model_aliases": [],
+      "currency": "USD",
+      "effective_from": "2026-09-22T00:00:00+00:00",
+      "effective_to": null,
+      "source": "seed:openai-pricing-2026-11-20",
+      "source_ref": "openai-pricing-2026-11-20",
+      "dimensions": {
+        "processing_mode": "standard"
+      },
+      "rates_per_1m_tokens": {
+        "input": 2.0,
+        "cached_input": 0.2,
+        "output": 10.0,
+        "reasoning_output": 10.0
+      },
+      "notes": "Standard short-context token pricing effective from release. Reasoning tokens are included in output, not charged twice."
+    },
+    {
+      "provider": "codex",
+      "model_ids": ["gpt-6-luna"],
+      "model_aliases": [],
+      "currency": "USD",
+      "effective_from": "2026-09-22T00:00:00+00:00",
+      "effective_to": null,
+      "source": "seed:openai-pricing-2026-11-20",
+      "source_ref": "openai-pricing-2026-11-20",
+      "dimensions": {
+        "processing_mode": "standard"
+      },
+      "rates_per_1m_tokens": {
+        "input": 0.1,
+        "cached_input": 0.01,
+        "output": 0.5,
+        "reasoning_output": 0.5
+      },
+      "notes": "Standard short-context token pricing effective from release. Reasoning tokens are included in output, not charged twice."
+    },
     {
       "provider": "codex",
       "model_ids": ["gpt-6.1-sol"],
