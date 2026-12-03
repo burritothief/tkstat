@@ -32,3 +32,8 @@ pub mod domain;
 pub mod ingest;
 pub mod render;
 pub mod timing;
+
+// Run the pricing specification's public API example with the crate doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/pricing-architecture.md")]
+mod pricing_specification {}

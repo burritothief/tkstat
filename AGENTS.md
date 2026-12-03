@@ -1,93 +1,59 @@
-# AGENTS.md
+# Contributor instructions
 
-## Project
+`tkstat` is a synchronous Rust CLI. It reads Claude Code and Codex session logs, stores usage in SQLite, and reports tokens and cost.
 
-`tkstat` reports Claude Code and Codex usage from local JSONL session logs. It stores request records in SQLite and renders terminal tables, charts, and structured reports.
+## Before a change
 
-## Build and test
+Read the [specification index](docs/README.md). Use the specification for the behavior you will change. For example, a new provider needs rules for request identity, display totals, and billable components. When a change affects a specified result, update the specification and its acceptance test in the same change.
 
-Run these checks before each commit.
+| Area | Implementation | Specification |
+| --- | --- | --- |
+| Commands and output | `src/cli.rs` validates arguments. `src/app.rs` dispatches commands. `src/main.rs` returns the process exit status. `src/render/` formats results. | [Command interface](docs/command-interface.md) |
+| Source logs | `src/ingest/` discovers files, parses events, and coordinates sync. `src/db/ingest.rs` stores requests and billing components. | [Ingestion](docs/ingestion.md) |
+| Database | `src/db/schema.rs` owns migrations. `src/db/mod.rs` opens the database. | [Storage and upgrades](docs/storage.md) |
+| Reports | `src/db/query.rs` selects and aggregates rows. `src/budget.rs` evaluates thresholds. `src/diagnostics.rs` gathers the doctor inventory. | [Reports](docs/reports.md) and [command interface](docs/command-interface.md) |
+| Rates and costs | `src/domain/` defines provider identity, usage, and billing components. `src/db/` stores rates and computes request costs. | [Pricing rules](docs/pricing-architecture.md) and [catalog maintenance](docs/pricing-catalog.md) |
+
+## Names and Rust documentation
+
+- Use the same term at each boundary. A *model family* groups models for a filter. A *model ID* identifies the exact model used for pricing. Use *provider selection* for the CLI choice that can include all providers.
+- Include units when the value could be ambiguous. Examples include `cost_usd`, `size_bytes`, and `mtime_secs`. Use `cache_creation_tokens` and `cache_read_tokens` for Claude counts. Use `cached_input_tokens` for the Codex subset of input.
+- Choose public names that read clearly at the call site, such as `ingest::sync`. Check CLI spellings, JSON fields, and existing Rust callers before a rename. Use the `Jsonl` prefix for Claude JSONL deserialization types.
+- Use `//!` to explain a module boundary. Use `///` to document a public contract. Document units, failure conditions, side effects, or an example when the signature leaves them unclear. Use `//` for a local constraint, such as why a checkpoint and its parser context must match.
+- Use short, active sentences in code comments and specifications. Omit comments that only repeat the code.
+
+## Implementation
+
+- Keep argument validation ahead of database access. Use typed enums for fixed choices. Use `clap::ValueEnum`, `FromStr`, `Display`, and Serde derives where they match the interface.
+- Use `anyhow::Result` at I/O and command boundaries. Add context that identifies the failing operation. Propagate unexpected errors. Represent expected absence with `Option`. Handle malformed log lines as specified for the current sync mode.
+- Avoid `unwrap` and `expect` outside tests unless the invariant is evident at the call site.
+- Keep the synchronous startup path short. Aim for a warm report in under 50 ms. Limit allocations while parsing logs. Use SQLite for grouping and summation. Read materialized costs for reporting. Prefer static dispatch for small fixed sets.
+- Keep dependencies small. Keep HTTP behind the `network-pricing` feature. Reports, bundled pricing, and catalog import must work offline.
+- For a schema change, increment `SCHEMA_VERSION` and implement the upgrade for supported versions. Test which data survives. Let SQLite compute generated columns such as `total_tokens`.
+
+## Verification
+
+Run these checks before each commit. CI also checks the minimum Rust version declared in [Cargo.toml](Cargo.toml) and runs tests on Linux, macOS, and Windows.
 
 ```sh
+cargo fmt --all -- --check
 cargo build --release --locked
 cargo test --locked
 cargo clippy --all-targets --all-features --locked -- -D warnings
-cargo fmt --all -- --check
 ```
 
-The release binary is `target/release/tkstat`. Use in-memory SQLite for database tests. Use synthetic logs in isolated temporary directories for filesystem and CLI tests.
+Check both feature configurations when a change affects them. Build the Rust documentation when you change public API docs or links.
 
-## Architecture
+```sh
+cargo check --all-targets --all-features --locked
+cargo check --all-targets --no-default-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked
+```
 
-- `main.rs` parses a command. `cli.rs` resolves flags, columns, report format, and table pricing requirements before database access. `app.rs` executes the command and routes its output.
-- `ingest/` discovers sources and adapts provider-specific JSONL records. Claude keeps the observation with the largest output count for each request across syncs. Codex keeps session and turn context with the safe byte offset. A pre-v16 cursor replays the prefix once on the next append.
-- `domain/` defines usage records, periods, normalized billing components, and provider identity.
-- `db/` owns migrations, transactions, pricing, and aggregation. A sync commits usage, billing components, costs, and offsets together. A forced rebuild replaces the selected providers inside that transaction. Unavailable cached sources and scan failures roll the rebuild back.
-- `db/query.rs` selects the displayed periods and calculates table totals. Count distinct sessions across the displayed groups when reporting sessions. Preserve local calendar boundaries and daylight-saving transitions.
-- `render/` formats reports. JSON and CSV use numeric costs when requested. Tables with default columns can display `N/A` when a rate is missing.
-- `diagnostics.rs` gathers read-only inventory for `--doctor`. `budget.rs` evaluates thresholds against priced periods.
+Test new functions in the affected module. Use in-memory SQLite and synthetic JSONL for unit tests. Use isolated temporary directories for file operations and black-box CLI tests. Keep the suite independent of live providers, personal paths, and user logs. Cover the relevant empty, malformed, missing, and zero-value cases. See the [integration test guide](tests/README.md). For packaging changes, verify the [release artifacts](docs/releases.md).
 
-New on-disk databases include the bundled catalog. Effective-dated pricing intervals and normalized components determine the cost. A provider generation identifies the materialized request costs that belong to that catalog. See [the pricing design](docs/pricing-architecture.md).
+## Version control
 
-## Code Standards
+Use Jujutsu in this repository. Fetch the target with `jj git fetch --remote origin`. Use a separate workspace for a nontrivial change. Inspect the revision and diff before each commit.
 
-### Naming
-
-- Use `creation`/`read` terminology for cache tokens, matching the Anthropic API. The API field `cache_creation_input_tokens` maps to our `cache_creation_tokens`. The column header abbreviation is `cache cr`.
-- Field names should be concise: `cost_usd` not `estimated_cost_usd`, `period` not `period_label`.
-- Module names should be specific: `domain/` not `model/`, `usage.rs` not `tokens.rs`, `pricing.rs` not `cost.rs`.
-- Serde deserialization types for JSONL use the `Jsonl` prefix (`JsonlEntry`, `JsonlMessage`, `JsonlUsage`), not `Raw`.
-- Public API functions should be descriptive at the call site: `ingest::sync()` not `ingest::run()`.
-
-### Error Handling
-
-- Use `anyhow::Result` everywhere. The crate is a CLI, not a library consumed by others, so structured error types add no value. Use `anyhow::bail!` for early returns with context.
-- **Never swallow errors**: no `.filter_map(|r| r.ok())` on iterators of Results. Use `.collect::<Result<Vec<_>, _>>()?` to propagate.
-- **No `.expect()` or `.unwrap()` in non-test code** unless the invariant is trivially provable (e.g., `NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()`). Prefer returning `Option`/`Result` or using `match`-based static lookups.
-
-### Types and Traits
-
-- Implement `FromStr` instead of inherent `from_str` methods. This enables `.parse::<T>()` and clap integration.
-- Implement `Display` for types that need string representation.
-- Derive `Serialize` on types that need JSON output rather than manually constructing `serde_json::Value`.
-- Use enums with `clap::ValueEnum` for CLI options with fixed choices. Never match on raw strings from CLI args.
-- Prefer static dispatch (`&'static T`, match arms) over HashMap for small fixed lookup tables (e.g., pricing).
-
-### Performance
-
-- No async. This is a sync CLI targeting <50ms response time.
-- Minimize allocations in hot paths. Process complete JSONL records and keep the trailing partial record for the next sync.
-- Let SQLite do aggregation (`GROUP BY`, `SUM`). Don't fetch all rows into Rust and aggregate in-memory.
-- Pre-compute derived values at ingest/refresh time so report queries can aggregate materialized rows directly.
-
-### Dependencies
-
-Keep dependencies small. Use the existing synchronous stack. SQLite is bundled with the binary. The default `network-pricing` feature enables HTTP for explicit pricing refreshes. Reports and bundled catalog operations must work offline. See `Cargo.toml` for the dependency list.
-
-## Testing
-
-- Every module has inline `#[cfg(test)]` tests. If you add a function, add tests for it.
-- Keep tests isolated from the network and user data. Use `Database::open_in_memory()` for DB tests. Use synthetic JSONL byte strings for parser tests.
-- Tests must not contain personal information, real usernames, or real local paths. Use generic names like `/home/alice/.claude/projects/...`.
-- Test edge cases: empty data, single row, malformed JSON lines, zero values, missing fields.
-- Run `cargo test` before every commit. Zero failures, zero warnings.
-- Run `cargo clippy -- -D warnings` before every commit.
-
-## SQLite Schema
-
-Schema version is tracked in a `schema_version` table. Add a migration for each supported upgrade path. Preserve user pricing and cached usage when the schema permits it. Refuse to write a newer schema. Bump the version constant in `schema.rs` if you change the schema.
-
-The `total_tokens` column is `GENERATED ALWAYS AS (...) STORED` — never write to it directly.
-
-## Version Control
-
-- Prefer Jujutsu (`jj`) over Git whenever `jj` is available. This project uses a colocated Jujutsu/Git checkout. For an existing Git checkout without `.jj`, run `jj git init --colocate` first.
-- Use `jj status`, `jj diff`, `jj log`, and `jj commit` for routine work. Fall back to Git when `jj` is unavailable or an operation is not supported by Jujutsu.
-- Use `jj git fetch --remote origin` to fetch. Track the relevant remote bookmark with `jj bookmark track <name>@origin`, move the local bookmark to the completed revision, and push it explicitly with `jj git push --remote origin --bookmark <name>`.
-- Run the required build, test, and Clippy checks explicitly before committing with `jj`; do not rely on Git commit hooks to run them.
-
-## Commit Style
-
-- Write commits in imperative mood: "Add heatmap renderer" not "Added heatmap renderer".
-- Keep commits focused. One logical change per commit.
-- Run tests before committing.
+Keep one logical change per commit. Use `<scope>: <imperative summary>` with a lowercase summary. For an authorized PR, verify the base and head, push its bookmark explicitly, and use `gh` to create or update the draft.

@@ -733,18 +733,6 @@ mod tests {
         assert_eq!(components[0].dimensions.region.as_deref(), Some("us"));
     }
 
-    #[test]
-    fn test_pricing_architecture_doc_defines_table_roles() {
-        let doc = include_str!("../../docs/pricing-architecture.md");
-        assert!(doc.contains("Cost calculation must use normalized billable usage components"));
-        assert!(
-            doc.contains("token_usage`: deduplicated request-level usage and display aggregates")
-        );
-        assert!(doc.contains("usage_billing_components`: normalized priced line items"));
-        assert!(doc.contains("pricing_intervals`: effective-dated rates"));
-        assert!(doc.contains("fail closed"));
-    }
-
     fn assert_component(
         components: &[BillableUsageComponent],
         category: TokenCategory,

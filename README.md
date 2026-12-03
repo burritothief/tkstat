@@ -268,8 +268,8 @@ Set `TKSTAT_PROFILE=1` to print stage timings for CLI/configuration, database op
 
 Use `--provider codex --force-update` to rebuild Codex usage independently. Existing databases keep their local pricing catalogs on upgrade. Use `--pricing-seed` to fill missing keys in an older catalog. An older binary refuses to write a database created by a newer schema version.
 
-## Contributing and security
+## Project specifications and development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and fixture-safety rules,
-[CHANGELOG.md](CHANGELOG.md) for release history, and [SECURITY.md](SECURITY.md) for reporting
-security issues.
+Start with the [project specifications](docs/README.md) for request identity, database upgrades, report output, and pricing rules. The [contributor instructions](AGENTS.md) describe the code layout and required checks. The [test guide](tests/README.md) lists the CLI suites and their fixtures.
+
+See the [release history](https://github.com/burritothief/tkstat/releases) and the [repository security page](https://github.com/burritothief/tkstat/security).
