@@ -1,6 +1,8 @@
 use crate::domain::usage::AggregatedRow;
 use crate::render::columns::Column;
 
+/// Include each metadata column that occurs in the displayed rows, then the requested metrics.
+/// Use raw token counts and six decimal places for USD.
 pub fn render_csv(rows: &[AggregatedRow], columns: &[Column]) -> String {
     let include_provider = rows.iter().any(|row| row.provider.is_some());
     let include_model = rows.iter().any(|row| row.model_id.is_some());

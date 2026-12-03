@@ -42,12 +42,12 @@ tkstat --utc -d      # daily usage with UTC calendar buckets
 
 ### Useful examples
 
-First-time setup and a clean ingest:
+A first run installs bundled pricing offline and ingests the available logs.
 
 ```
-tkstat --pricing-seed
+tkstat
+tkstat --by-provider
 tkstat --pricing-audit
-tkstat --force-update --provider all --by-provider
 ```
 
 Compare where usage is coming from:
@@ -217,11 +217,11 @@ Budget warnings are printed to stderr and use the active provider/model/project/
 
 Claude Code stores session logs under its projects directory. Codex stores session logs under its dated sessions directory. Each provider adapter normalizes its own token records into UTC instants in the local database.
 
-`tkstat` maintains a SQLite database in the operating system's local data directory and caches parsed token records there. On each run it checks which JSONL files have changed since the last read (by file size and mtime) and only parses the new bytes.
+`tkstat` maintains a SQLite database in the operating system's local data directory and caches parsed token records there. On each run it checks which JSONL files have changed since the last read (by file size and mtime) and resumes at the last complete record. Codex also checkpoints its session context. On the first append after an upgrade from v15, tkstat reads the old prefix once to recover that context.
 
 Normalized billing components remain the auditable source for cost calculation. A one-row-per-request materialized cost cache makes normal reports fast; ingestion prices only new requests, and an explicit pricing refresh reprices the affected provider. Full component and coverage validation runs during mutations and `--pricing-audit`, while mutation triggers ensure direct database corruption still fails closed.
 
-Use `--force-update` to wipe the database and re-ingest everything (e.g., after changing pricing config).
+Use `--force-update` to rebuild usage for the selected providers from their current logs. A successful rebuild drops cached history for files that have been removed. Scan errors roll the rebuild back. Pricing refreshes reprice cached usage directly.
 
 ## Database
 
@@ -239,7 +239,7 @@ tkstat --force-update           # full re-ingest
 
 The default database is `tkstat/tkstat.db` under the platform's local data directory: typically `~/.local/share` on Linux, `~/Library/Application Support` on macOS, and `%LOCALAPPDATA%` on Windows. `tkstat --doctor` prints the resolved path. You can also set the `TKSTAT_DB` environment variable.
 
-Schema v15 stores provider plus exact model identity for every usage row, normalized billing components, effective-dated pricing, provider pricing generations, and materialized request costs. `token_usage.timestamp` and `pricing_intervals.effective_from` / `effective_to` are stored as canonical UTC RFC3339 instants. Provider ids are canonical storage keys (`claude-code`, `codex`); friendly CLI aliases such as `--provider claude` are normalized before querying. Because `tkstat` is pre-1.0, older schemas may rebuild or backfill derived caches during the first run after upgrade.
+Schema v16 stores provider plus exact model identity for every usage row, normalized billing components, effective-dated pricing, provider pricing generations, and materialized request costs. `token_usage.timestamp` and `pricing_intervals.effective_from` / `effective_to` are stored as canonical UTC RFC3339 instants. Provider ids are canonical storage keys (`claude-code`, `codex`); friendly CLI aliases such as `--provider claude` are normalized before querying. Because `tkstat` is pre-1.0, older schemas may rebuild or backfill derived caches during the first run after upgrade.
 
 ### Timezone model
 
@@ -258,16 +258,18 @@ tkstat --pricing-refresh
 tkstat --pricing-audit --json
 ```
 
-Cost-bearing reports fail closed when pricing coverage is missing. If you see an error naming a provider, model id, token category, and date range, run `tkstat --pricing-refresh` to fetch that provider's official pricing, then use `tkstat --pricing-audit` if coverage is still unavailable. Token-only reports continue to work without pricing coverage. `--pricing-seed` remains the offline fallback and `--pricing-import` accepts a reviewed override.
+Tables with the default columns show `N/A` for a group or total that contains unpriced usage. Explicit cost columns, numeric exports that include cost, and budgets require complete pricing coverage. If you see an error naming a provider, model id, token category, and date range, run `tkstat --pricing-refresh` to fetch that provider's official pricing, then use `tkstat --pricing-audit` if coverage is still unavailable. Token-only reports continue to work without pricing coverage. `--pricing-seed` remains the offline fallback and `--pricing-import` accepts a reviewed override.
 
 `--pricing-refresh` is the only normal workflow that accesses the network. Providers refresh in independent transactions: a successful provider is committed, while a failed parser or validation retains that provider's last-known-good prices and makes the command exit nonzero. Live fetching is compiled by the default `network-pricing` feature; builds using `--no-default-features` retain seed and import workflows.
 
+Run `python3 scripts/benchmark_incremental.py target/release/tkstat` from a checkout to time a short report over sparse history and an append to a large Codex log. The benchmark uses synthetic logs in a temporary directory.
+
 Set `TKSTAT_PROFILE=1` to print stage timings for CLI/configuration, database open, source synchronization, querying/rendering, and output.
 
-`--force-update` clears cached usage rows and file offsets, but keeps locally cached pricing intervals. If pricing was never seeded or refreshed, run one of the pricing commands before cost-bearing reports.
+Use `--provider codex --force-update` to rebuild Codex usage independently. Existing databases keep their local pricing catalogs on upgrade. Use `--pricing-seed` to fill missing keys in an older catalog. An older binary refuses to write a database created by a newer schema version.
 
-## Contributing and security
+## Project specifications and development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and fixture-safety rules,
-[CHANGELOG.md](CHANGELOG.md) for release history, and [SECURITY.md](SECURITY.md) for reporting
-security issues.
+Start with the [project specifications](docs/README.md) for request identity, database upgrades, report output, and pricing rules. The [contributor instructions](AGENTS.md) describe the code layout and required checks. The [test guide](tests/README.md) lists the CLI suites and their fixtures.
+
+See the [release history](https://github.com/burritothief/tkstat/releases) and the [repository security page](https://github.com/burritothief/tkstat/security).

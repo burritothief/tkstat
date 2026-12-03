@@ -2,49 +2,46 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-/// Resolve the Claude data directory.
-/// Priority: CLI flag > CLAUDE_CONFIG_DIR env > ~/.config/claude/projects > ~/.claude/projects
-pub fn resolve_data_dir(cli_override: Option<&str>) -> Result<Option<PathBuf>> {
+/// Resolve the Claude projects directory. An explicit path must name a directory.
+/// An environment override is authoritative even when its directory is missing.
+/// Without an override, try the platform config directory, then the home directory.
+pub fn resolve_claude_projects_dir(cli_override: Option<&str>) -> Result<Option<PathBuf>> {
     if let Some(dir) = cli_override {
-        let p = PathBuf::from(dir);
-        if p.is_dir() {
-            return Ok(Some(p));
+        let projects_dir = PathBuf::from(dir);
+        if projects_dir.is_dir() {
+            return Ok(Some(projects_dir));
         }
         anyhow::bail!("specified data dir does not exist: {dir}");
     }
 
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        let p = PathBuf::from(dir).join("projects");
-        if p.is_dir() {
-            return Ok(Some(p));
-        }
+        return Ok(Some(PathBuf::from(dir).join("projects")));
     }
 
     if let Some(config) = dirs::config_dir() {
-        let p = config.join("claude").join("projects");
-        if p.is_dir() {
-            return Ok(Some(p));
+        let projects_dir = config.join("claude").join("projects");
+        if projects_dir.is_dir() {
+            return Ok(Some(projects_dir));
         }
     }
 
     if let Some(home) = dirs::home_dir() {
-        let p = home.join(".claude").join("projects");
-        if p.is_dir() {
-            return Ok(Some(p));
+        let projects_dir = home.join(".claude").join("projects");
+        if projects_dir.is_dir() {
+            return Ok(Some(projects_dir));
         }
     }
 
     Ok(None)
 }
 
-/// Resolve the Codex home directory.
-/// Priority: CODEX_HOME env > ~/.codex
+/// Earlier name for [`resolve_claude_projects_dir`].
+pub use resolve_claude_projects_dir as resolve_data_dir;
+
+/// Use the configured Codex home, or an existing `~/.codex` directory.
 pub fn resolve_codex_home() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CODEX_HOME") {
-        let p = PathBuf::from(dir);
-        if p.is_dir() {
-            return Some(p);
-        }
+        return Some(PathBuf::from(dir));
     }
 
     dirs::home_dir()
@@ -52,8 +49,7 @@ pub fn resolve_codex_home() -> Option<PathBuf> {
         .filter(|p| p.is_dir())
 }
 
-/// Resolve the database path.
-/// Priority: CLI flag > TKSTAT_DB env > ~/.local/share/tkstat/tkstat.db
+/// Resolve the database path from an argument, then `TKSTAT_DB`, then the platform local data directory.
 pub fn resolve_db_path(cli_override: Option<&str>) -> PathBuf {
     if let Some(path) = cli_override {
         return PathBuf::from(path);
@@ -94,6 +90,6 @@ mod tests {
 
     #[test]
     fn test_resolve_data_dir_missing_override_errors() {
-        assert!(resolve_data_dir(Some("/definitely/not/tkstat")).is_err());
+        assert!(resolve_claude_projects_dir(Some("/definitely/not/tkstat")).is_err());
     }
 }

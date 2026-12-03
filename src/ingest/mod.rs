@@ -1,3 +1,5 @@
+//! Provider discovery, parsing, and transactional updates to the usage cache.
+
 pub mod claude;
 pub mod codex;
 mod jsonl;
@@ -6,7 +8,7 @@ pub mod walker;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, Transaction};
 
 use crate::db::Database;
 use crate::domain::provider::ProviderId;
@@ -16,7 +18,10 @@ use crate::ingest::walker::SourceFile;
 #[derive(Debug, Clone)]
 pub struct ParsedFile {
     pub records: Vec<TokenRecord>,
+    /// Byte position immediately after the complete prefix. Resume reading at this position.
     pub safe_byte_offset: u64,
+    /// Session context at the same offset. Commit both values with the observed requests.
+    pub parser_context: Option<codex::CodexSessionState>,
     pub parse_errors: u64,
 }
 
@@ -25,17 +30,21 @@ pub trait ProviderAdapter {
     fn provider(&self) -> ProviderId;
     fn discover(&self) -> Result<Vec<SourceFile>>;
     fn parse_file(&self, path: &Path, offset: u64, file_info: &SourceFile) -> Result<ParsedFile>;
+    /// Read from the saved byte offset. Stateful adapters can restore the context for that offset.
+    fn resume(&self, file: &SourceFile, offset: u64, _context: Option<&str>) -> Result<ParsedFile> {
+        self.parse_file(&file.path, offset, file)
+    }
 }
 
 /// Claude Code JSONL provider adapter.
 pub struct ClaudeCodeAdapter {
-    data_dir: PathBuf,
+    projects_dir: PathBuf,
 }
 
 impl ClaudeCodeAdapter {
-    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(projects_dir: impl Into<PathBuf>) -> Self {
         Self {
-            data_dir: data_dir.into(),
+            projects_dir: projects_dir.into(),
         }
     }
 }
@@ -46,7 +55,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
     }
 
     fn discover(&self) -> Result<Vec<SourceFile>> {
-        walker::discover_jsonl_files(&self.data_dir)
+        walker::discover_jsonl_files(&self.projects_dir)
     }
 
     fn parse_file(&self, path: &Path, offset: u64, file_info: &SourceFile) -> Result<ParsedFile> {
@@ -78,6 +87,14 @@ impl ProviderAdapter for CodexAdapter {
 
     fn parse_file(&self, path: &Path, offset: u64, file_info: &SourceFile) -> Result<ParsedFile> {
         codex::parse_session_file(path, offset, file_info)
+    }
+    fn resume(&self, file: &SourceFile, offset: u64, context: Option<&str>) -> Result<ParsedFile> {
+        if offset > 0
+            && let Some(context) = context
+        {
+            return codex::resume_session_file(file, offset, serde_json::from_str(context)?);
+        }
+        self.parse_file(&file.path, offset, file)
     }
 }
 
@@ -142,8 +159,8 @@ impl IngestReport {
     }
 }
 
-/// Run the full ingestion pipeline: walk → parse → dedup → insert.
-/// Returns the number of new records inserted.
+/// Synchronize selected sources and return the number of new request IDs.
+/// A replacement for an existing Claude request contributes zero to this count.
 pub fn sync(
     db: &Database,
     sources: &ProviderSources,
@@ -153,48 +170,43 @@ pub fn sync(
     Ok(sync_with_report(db, sources, provider, force)?.inserted_records())
 }
 
-/// Run the full ingestion pipeline and return provider-level status metadata.
+/// Synchronize the selected providers in one transaction. `None` selects all providers.
+///
+/// On an incremental sync, inspect the report for skipped files and malformed records.
+/// A forced rebuild rolls back the selected providers together if a scan fails.
 pub fn sync_with_report(
     db: &Database,
     sources: &ProviderSources,
     provider: Option<ProviderId>,
     force: bool,
 ) -> Result<IngestReport> {
+    let tx = Transaction::new_unchecked(db.conn(), rusqlite::TransactionBehavior::Immediate)?;
     let mut report = IngestReport::default();
-    if provider.is_none_or(|provider| provider == ProviderId::ClaudeCode) {
-        match &sources.claude_data_dir {
-            Some(data_dir) => {
-                let adapter = ClaudeCodeAdapter::new(data_dir);
-                report.providers.push(sync_provider_with_report(
-                    db,
-                    &adapter,
-                    Some(data_dir),
-                    force,
-                )?);
-            }
-            None => report
-                .providers
-                .push(unconfigured_provider_report(db, ProviderId::ClaudeCode)?),
+    for &id in &ProviderId::ALL {
+        if provider.is_some_and(|selected| selected != id) {
+            continue;
         }
-    }
-
-    if provider.is_none_or(|provider| provider == ProviderId::Codex) {
-        match &sources.codex_home {
-            Some(codex_home) => {
-                let adapter = CodexAdapter::new(codex_home);
-                report.providers.push(sync_provider_with_report(
-                    db,
-                    &adapter,
-                    Some(codex_home),
-                    force,
-                )?);
-            }
-            None => report
-                .providers
-                .push(unconfigured_provider_report(db, ProviderId::Codex)?),
+        let result = match id {
+            ProviderId::ClaudeCode => match &sources.claude_data_dir {
+                Some(path) => {
+                    sync_source(db, &tx, &ClaudeCodeAdapter::new(path), Some(path), force)?
+                }
+                None => unconfigured_provider_report(db, id)?,
+            },
+            ProviderId::Codex => match &sources.codex_home {
+                Some(path) => sync_source(db, &tx, &CodexAdapter::new(path), Some(path), force)?,
+                None => unconfigured_provider_report(db, id)?,
+            },
+        };
+        if force
+            && result.status != ProviderIngestStatus::Available
+            && (provider.is_some() || has_cached_usage(&tx, id)?)
+        {
+            anyhow::bail!("cannot rebuild {id}: source unavailable; retained cached usage");
         }
+        report.providers.push(result);
     }
-
+    tx.commit()?;
     Ok(report)
 }
 
@@ -206,6 +218,27 @@ pub fn sync_provider(db: &Database, adapter: &dyn ProviderAdapter, force: bool) 
 /// Run ingestion for a single provider adapter and return provider status metadata.
 pub fn sync_provider_with_report(
     db: &Database,
+    adapter: &dyn ProviderAdapter,
+    path: Option<&Path>,
+    force: bool,
+) -> Result<ProviderIngestReport> {
+    let tx = Transaction::new_unchecked(db.conn(), rusqlite::TransactionBehavior::Immediate)?;
+    let report = sync_source(db, &tx, adapter, path, force)?;
+    tx.commit()?;
+    Ok(report)
+}
+
+fn has_cached_usage(tx: &Transaction<'_>, provider: ProviderId) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM token_usage WHERE provider=?1)",
+        [provider.as_str()],
+        |r| r.get(0),
+    )?)
+}
+
+fn sync_source(
+    db: &Database,
+    tx: &Transaction<'_>,
     adapter: &dyn ProviderAdapter,
     path: Option<&Path>,
     force: bool,
@@ -228,7 +261,32 @@ pub fn sync_provider_with_report(
     }
 
     let files = adapter.discover()?;
-    let states = if force {
+    let checkpoints = if force {
+        if files.is_empty() && has_cached_usage(tx, provider)? {
+            anyhow::bail!(
+                "cannot rebuild {provider}: no source files found; retained cached usage"
+            );
+        }
+        let was_dirty: bool = tx.query_row(
+            "SELECT billing_components_dirty FROM integrity_state WHERE id=1",
+            [],
+            |r| r.get(0),
+        )?;
+        for table in ["usage_billing_components", "token_usage", "file_state"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE provider=?1"),
+                [provider.as_str()],
+            )?;
+        }
+        if !was_dirty
+            || crate::db::pricing_validation::scan_billing_integrity(tx, "", &[], Some(1))?
+                .is_empty()
+        {
+            tx.execute(
+                "UPDATE integrity_state SET billing_components_dirty=0 WHERE id=1",
+                [],
+            )?;
+        }
         std::collections::HashMap::new()
     } else {
         db.get_file_states(provider)?
@@ -239,21 +297,21 @@ pub fn sync_provider_with_report(
     let mut findings = Vec::new();
 
     for file in &files {
-        let state = states.get(&file.path).cloned();
+        let checkpoint = checkpoints.get(&file.path);
 
-        if let Some(ref st) = state
-            && st.size_bytes >= 0
-            && st.size_bytes as u64 == file.size_bytes
-            && st.mtime_secs == file.mtime_secs
-            && st.last_byte_offset >= st.size_bytes
+        if let Some(saved) = checkpoint
+            && saved.size_bytes >= 0
+            && saved.size_bytes as u64 == file.size_bytes
+            && saved.mtime_secs == file.mtime_secs
+            && saved.last_byte_offset >= saved.size_bytes
         {
             continue;
         }
 
-        let offset = match &state {
-            Some(st) => {
-                let stored_offset = st.last_byte_offset.max(0) as u64;
-                let stored_size = st.size_bytes.max(0) as u64;
+        let offset = match checkpoint {
+            Some(saved) => {
+                let stored_offset = saved.last_byte_offset.max(0) as u64;
+                let stored_size = saved.size_bytes.max(0) as u64;
                 if file.size_bytes < stored_offset || file.size_bytes < stored_size {
                     0
                 } else if file.size_bytes > stored_offset {
@@ -265,8 +323,15 @@ pub fn sync_provider_with_report(
             None => 0,
         };
 
-        let parsed = match adapter.parse_file(&file.path, offset, file) {
+        let parsed = match adapter.resume(
+            file,
+            offset,
+            checkpoint.and_then(|saved| saved.parser_context.as_deref()),
+        ) {
             Ok(parsed) => parsed,
+            Err(err) if force => {
+                return Err(err.context(format!("rebuilding {}", file.path.display())));
+            }
             Err(err) => {
                 findings.push(IngestFinding {
                     provider,
@@ -290,15 +355,34 @@ pub fn sync_provider_with_report(
             });
         }
 
-        let count = db.insert_records(&parsed.records)?;
+        if force && parsed.safe_byte_offset < file.size_bytes {
+            anyhow::bail!(
+                "cannot rebuild {}: incomplete final record; retained cached usage",
+                file.path.display()
+            );
+        }
+        if force && parsed.parse_errors > 0 {
+            anyhow::bail!(
+                "cannot rebuild {}: {} malformed lines; retained cached usage",
+                file.path.display(),
+                parsed.parse_errors
+            );
+        }
+        let count = crate::db::ingest::insert_in_transaction(tx, &parsed.records)?;
         total_inserted += count;
 
-        db.update_file_state(
+        let context = parsed
+            .parser_context
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        db.save_checkpoint(
             provider,
             &file.path,
             file.size_bytes,
             file.mtime_secs,
             parsed.safe_byte_offset,
+            context.as_deref(),
         )?;
     }
 

@@ -1,3 +1,5 @@
+//! Parse command-line arguments and resolve the report, output format, and cost policy.
+
 use chrono::NaiveDate;
 use clap::{ArgGroup, Parser, ValueEnum};
 
@@ -17,20 +19,29 @@ pub enum ChartMetric {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum ProviderArg {
+pub enum ProviderSelection {
     All,
     #[value(name = "claude-code", alias = "claude")]
     ClaudeCode,
     Codex,
 }
 
-impl ProviderArg {
-    pub const fn provider(self) -> Option<ProviderId> {
+/// Earlier name for [`ProviderSelection`].
+pub use ProviderSelection as ProviderArg;
+
+impl ProviderSelection {
+    /// Return the database filter. An unrestricted selection has no provider predicate.
+    pub const fn single_provider(self) -> Option<ProviderId> {
         match self {
             Self::All => None,
             Self::ClaudeCode => Some(ProviderId::ClaudeCode),
             Self::Codex => Some(ProviderId::Codex),
         }
+    }
+
+    /// Compatibility spelling for [`Self::single_provider`].
+    pub const fn provider(self) -> Option<ProviderId> {
+        self.single_provider()
     }
 
     pub fn providers(self) -> &'static [ProviderId] {
@@ -57,6 +68,36 @@ pub enum OutputMode {
     Chart,
     Json(TimePeriod),
     Oneline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    Text,
+    Json,
+    Csv,
+}
+
+#[derive(Debug)]
+pub enum CommandAction {
+    Doctor,
+    AuditPricing,
+    SeedPricing,
+    RefreshPricing,
+    ImportPricing(std::path::PathBuf),
+    Report(ReportOptions),
+}
+
+pub struct ResolvedCommand {
+    pub cli: Cli,
+    pub action: CommandAction,
+}
+
+#[derive(Debug)]
+pub struct ReportOptions {
+    pub mode: OutputMode,
+    pub columns: Vec<crate::render::columns::Column>,
+    pub format: OutputFormat,
+    pub cost_policy: crate::db::query::CostPolicy,
 }
 
 #[derive(Parser, Debug)]
@@ -175,7 +216,7 @@ pub struct Cli {
         value_enum,
         default_value = "all"
     )]
-    pub provider: ProviderArg,
+    pub provider: ProviderSelection,
 
     /// Filter by model family (opus, sonnet, haiku, fable, mythos)
     #[arg(long = "model-family", value_name = "FAMILY")]
@@ -297,7 +338,7 @@ pub struct Cli {
 
     // -- Database --
     /// Force full re-ingestion
-    #[arg(long = "force-update")]
+    #[arg(long = "force-update", conflicts_with = "maintenance")]
     pub force_update: bool,
 
     /// Path to the SQLite database
@@ -362,6 +403,69 @@ fn parse_positive_f64(value: &str) -> Result<f64, String> {
 }
 
 impl Cli {
+    /// Resolve report defaults and validate the arguments before opening the database.
+    ///
+    /// # Errors
+    ///
+    /// Returns the argument error for an inverted date range or an invalid column list.
+    pub fn into_command(mut self) -> Result<ResolvedCommand, String> {
+        use crate::db::query::CostPolicy;
+        use crate::render::columns::{self, Column};
+        self.validate()?;
+        let columns = self
+            .columns
+            .as_deref()
+            .map(columns::parse_columns)
+            .transpose()?
+            .unwrap_or_else(columns::default_columns);
+        let format = if self.json {
+            OutputFormat::Json
+        } else if self.csv {
+            OutputFormat::Csv
+        } else {
+            OutputFormat::Text
+        };
+        let mode = self.output_mode();
+        let cost_policy =
+            if self.json || self.daily_budget_usd.is_some() || self.monthly_budget_usd.is_some() {
+                CostPolicy::Required
+            } else {
+                match mode {
+                    OutputMode::Chart | OutputMode::Heatmap => {
+                        matches!(self.chart_metric, ChartMetric::Cost).into()
+                    }
+                    OutputMode::CostExplain
+                    | OutputMode::Budget
+                    | OutputMode::Oneline
+                    | OutputMode::Summary => CostPolicy::Required,
+                    _ if !columns.contains(&Column::Cost) => CostPolicy::Omit,
+                    _ if self.columns.is_none() && format == OutputFormat::Text => {
+                        CostPolicy::IfAvailable
+                    }
+                    _ => CostPolicy::Required,
+                }
+            };
+        let action = if self.doctor {
+            CommandAction::Doctor
+        } else if self.pricing_audit {
+            CommandAction::AuditPricing
+        } else if self.pricing_seed {
+            CommandAction::SeedPricing
+        } else if self.pricing_refresh {
+            CommandAction::RefreshPricing
+        } else if let Some(path) = self.pricing_import.take() {
+            CommandAction::ImportPricing(path.into())
+        } else {
+            CommandAction::Report(ReportOptions {
+                mode,
+                columns,
+                format,
+                cost_policy,
+            })
+        };
+        Ok(ResolvedCommand { cli: self, action })
+    }
+
     /// Validate relationships that clap cannot express declaratively.
     pub fn validate(&self) -> Result<(), String> {
         if let (Some(begin), Some(end)) = (self.begin, self.end)
@@ -376,9 +480,9 @@ impl Cli {
 
     pub fn provider_label(&self) -> &'static str {
         match self.provider {
-            ProviderArg::All => ALL_PROVIDERS_LABEL,
-            ProviderArg::ClaudeCode => CLAUDE_CODE_PROVIDER,
-            ProviderArg::Codex => CODEX_PROVIDER,
+            ProviderSelection::All => ALL_PROVIDERS_LABEL,
+            ProviderSelection::ClaudeCode => CLAUDE_CODE_PROVIDER,
+            ProviderSelection::Codex => CODEX_PROVIDER,
         }
     }
 
@@ -455,7 +559,7 @@ impl Cli {
             } else {
                 ReportTimeZone::Local
             },
-            provider: self.provider.provider(),
+            provider: self.provider.single_provider(),
             model: self.model.clone(),
             model_family: self.model_family.clone(),
             project: self.project.clone(),
@@ -517,14 +621,17 @@ mod tests {
     #[test]
     fn test_provider_flag_parses_codex() {
         let cli = Cli::parse_from(["tkstat", "--provider", "codex"]);
-        assert_eq!(cli.provider.provider(), Some(ProviderId::Codex));
+        assert_eq!(cli.provider.single_provider(), Some(ProviderId::Codex));
         assert_eq!(cli.query_filter().provider, Some(ProviderId::Codex));
     }
 
     #[test]
     fn test_provider_flag_canonicalizes_claude_code_and_alias() {
         let canonical = Cli::parse_from(["tkstat", "--provider", "claude-code"]);
-        assert_eq!(canonical.provider.provider(), Some(ProviderId::ClaudeCode));
+        assert_eq!(
+            canonical.provider.single_provider(),
+            Some(ProviderId::ClaudeCode)
+        );
         assert_eq!(
             canonical.query_filter().provider,
             Some(ProviderId::ClaudeCode)
@@ -532,7 +639,10 @@ mod tests {
         assert_eq!(canonical.provider_label(), "claude-code");
 
         let alias = Cli::parse_from(["tkstat", "--provider", "claude"]);
-        assert_eq!(alias.provider.provider(), Some(ProviderId::ClaudeCode));
+        assert_eq!(
+            alias.provider.single_provider(),
+            Some(ProviderId::ClaudeCode)
+        );
         assert_eq!(alias.query_filter().provider, Some(ProviderId::ClaudeCode));
         assert_eq!(alias.provider_label(), "claude-code");
     }

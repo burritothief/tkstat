@@ -1,5 +1,7 @@
+//! Schema creation and upgrades. The version changes in the same transaction as the data.
+
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::db::table_exists;
 use crate::domain::pricing::billable_usage_components;
@@ -7,7 +9,7 @@ use crate::domain::provider::ProviderId;
 use crate::domain::timestamp::parse_canonical_utc_rfc3339;
 use crate::domain::usage::{ModelFamily, TokenRecord};
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 struct MigrationPlan {
     reset_usage_cache: bool,
@@ -94,6 +96,7 @@ impl MigrationPlan {
             migrate_pricing_dimensions(conn)?;
         }
         create_tables(conn)?;
+        add_parser_checkpoint(conn)?;
         if self.backfill_billing_components {
             backfill_usage_billing_components(conn)?;
         }
@@ -104,6 +107,35 @@ impl MigrationPlan {
 }
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
+    migrate(conn, false)
+}
+
+pub(crate) fn read_version(conn: &Connection) -> Result<Option<i64>> {
+    if !table_exists(conn, "schema_version")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+fn supported_version(conn: &Connection) -> Result<Option<i64>> {
+    let current = read_version(conn)?;
+    if let Some(version) = current
+        && version > SCHEMA_VERSION
+    {
+        anyhow::bail!(
+            "database schema {version} is newer than supported version {SCHEMA_VERSION}; upgrade tkstat"
+        );
+    }
+    Ok(current)
+}
+
+pub(crate) fn migrate(conn: &Connection, seed_new: bool) -> Result<()> {
+    // Switching journal mode can modify the file. Reject a newer schema first.
+    supported_version(conn)?;
     conn.execute_batch(
         "PRAGMA foreign_keys=ON;
          PRAGMA journal_mode=WAL;
@@ -118,17 +150,29 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         )",
     )?;
 
-    let current: Option<i64> = tx
-        .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
-            row.get(0)
-        })
-        .ok();
-
-    if let Some(plan) = MigrationPlan::from_version(current) {
+    let current = supported_version(&tx)?;
+    if current == Some(15) {
+        add_parser_checkpoint(&tx)?;
+        set_version(&tx, SCHEMA_VERSION)?;
+    } else if let Some(plan) = MigrationPlan::from_version(current) {
         plan.execute(&tx)?;
+        if current.is_none() && seed_new {
+            crate::db::pricing::seed_new_database(&tx)?;
+        }
     }
 
     tx.commit()?;
+    Ok(())
+}
+
+fn add_parser_checkpoint(conn: &Connection) -> Result<()> {
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_state') WHERE name='parser_context')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        conn.execute_batch("ALTER TABLE file_state ADD COLUMN parser_context TEXT")?;
+    }
     Ok(())
 }
 

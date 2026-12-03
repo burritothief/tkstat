@@ -1,41 +1,58 @@
-# Pricing Architecture Decision
+# Pricing rules
 
-## Status
+## Convert display counts to billable counts
 
-Accepted for the accuracy-first pricing work that starts after tkstat 0.2.3.
+A display count can contain a smaller count that has a different rate. Convert each request to billable components before looking up prices. Keep the wide token columns for display. Use the normalized components for billing.
 
-## Decision
+| Provider | Display total | Billable components |
+| --- | --- | --- |
+| Claude Code | Input + output + cache read + cache creation | Price each positive category separately. Split cache creation by the reported five-minute and one-hour lifetimes. If the reported aggregate exceeds the split sum, price the remainder under the generic cache creation category. |
+| Codex | Input + output | Bill uncached input at the input rate, cached input at its own rate, and all output at the output rate. Reasoning output is already included in output. |
 
-Cost calculation must use normalized billable usage components as the canonical cost input. Each component represents one priced line item with provider, exact model id, UTC usage timestamp, token category, token count, currency, and any pricing-relevant modifiers such as service tier, speed, region, processing mode, or source detail.
+For example, 100 Codex input tokens, including 40 cached tokens, and 20 output tokens, including 7 reasoning tokens, give a display total of **120**. The billable counts are **60 input, 40 cached input, and 20 output**. Subtraction for uncached input has a lower bound of zero.
 
-The existing wide columns on `token_usage` remain the display and compatibility surface. Reports can keep reading `input_tokens`, `output_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `cached_input_tokens`, `reasoning_output_tokens`, and `total_tokens` for table, JSON, CSV, chart, heatmap, and budget display totals. Those wide columns are not the long-term source of truth for cost.
+The following Rust example checks the counts for that request.
 
-Effective-dated pricing intervals are the source of truth for rates. Price lookup must match each billable component by provider, model id, token category, UTC timestamp, and every pricing dimension that affects the rate. Missing or overlapping matches must fail closed before structured report output is emitted.
+```rust
+use tkstat::domain::pricing::{billable_token_categories, TokenCategory, TokenCounts};
+use tkstat::domain::provider::ProviderId;
 
-If retained, `token_usage.cost_usd` is a deprecated compatibility/cache field. It is not authoritative for new cost-bearing reports, because pricing refreshes and effective-dated corrections must be able to recompute costs from billing components and pricing intervals.
+let counts = TokenCounts {
+    input_tokens: 100,
+    output_tokens: 20,
+    cached_input_tokens: 40,
+    reasoning_output_tokens: 7,
+    cache_creation_tokens: 0,
+    cache_read_tokens: 0,
+};
+let billable = billable_token_categories(ProviderId::Codex, counts);
+assert_eq!(billable.len(), 3);
+assert!(billable.contains(&(TokenCategory::Input, 60)));
+assert!(billable.contains(&(TokenCategory::CachedInput, 40)));
+assert!(billable.contains(&(TokenCategory::Output, 20)));
+```
 
-## Rationale
+## Match a rate
 
-Wide token columns are practical for display, but they do not scale to provider-specific pricing details. Claude cache writes can have distinct TTL prices, and request modifiers such as service tier, speed, or inference geography can change rates. Codex/OpenAI usage can introduce processing-mode or data-residency dimensions. Adding one column per token category and modifier would keep increasing query complexity and make coverage validation fragile.
+Match the provider, exact model ID, token category, currency, and normalized dimensions. Dimensions include service tier, speed, region, processing mode, and source detail. Source detail distinguishes Claude cache creation lifetimes. A missing dimension matches only another missing dimension.
 
-Raw metadata alone is also insufficient as the cost source because it makes SQL reporting and exact coverage validation harder. Parsed, normalized billable components keep the important provider facts while giving pricing lookup one stable shape.
+Use the UTC request timestamp. A rate applies from its start time, inclusive, to its end time, exclusive. A null end time keeps the interval open. At the boundary between adjacent intervals, use the later rate. For each component, multiply the token count by the USD rate per million tokens and divide by one million.
 
-## Table Roles
+Keep display counts in `token_usage`, billable components in `usage_billing_components`, and rates in `pricing_intervals`. Store one derived cost record per request in `usage_costs`. Record the price status and the provider pricing generation with it. Read this record when aggregating costs. The legacy `token_usage.cost_usd` field cannot supply a current report cost. Repricing must use the stored billable components so that a rate correction can apply after a source log disappears.
 
-- `token_usage`: deduplicated request-level usage and display aggregates. This table preserves provider, exact model id, timestamps, project/session metadata, and wide token totals for user-facing reports.
-- `usage_billing_components`: normalized priced line items derived from `token_usage` and provider logs. This is the canonical cost input.
-- `pricing_intervals`: effective-dated rates keyed by provider, model id, token category, currency, timestamp range, and pricing dimensions. This is the rate source of truth.
-- `usage_costs`: one derived row per usage request, tied to a provider pricing generation. Reports aggregate this cache; missing or ambiguous status still fails closed.
-- `pricing_state`: provider-local generation and dirty state used to invalidate materialized costs transactionally.
+A database trigger marks derived data as dirty when its inputs change. Normal ingestion updates affected request costs. A catalog change updates the affected provider. A clean report can use the indexed costs without scanning all billing components. An explicit audit can inspect coverage and component integrity.
 
-## Consequences
+## Missing rates and invalid data
 
-Cost-bearing queries must validate coverage over the full component price key. Token-only reports may continue to work without pricing coverage. Pricing audit and doctor diagnostics should explain missing catalog coverage, stale source data, unsupported modifiers, and assumptions used for default dimensions.
+| Request | Behavior |
+| --- | --- |
+| Text table with default columns | Show `N/A` for each displayed group with a missing rate and for a footer that includes that group. Keep the token counts. |
+| Explicit cost column, numeric export with cost, summary, cost chart, budget, or cost explanation | Require complete pricing for matching usage. Return an error before emitting a numeric result if a rate is missing. Tabular JSON always includes cost. |
+| Token-only query without a budget threshold | Return usage without requiring pricing coverage. |
+| Cost query with ambiguous rates, invalid billing components, or a stale cost cache | Return an error. The default table also requires these checks. |
 
-Full integrity and coverage scans run when derived data changes and during explicit audits, not on every successful report. SQLite mutation triggers mark pricing or component state dirty so out-of-band changes cannot silently reuse stale materialized costs.
+A zero price is valid when one applicable interval specifies a zero rate. A missing price must never become a numeric zero in user output. Pricing audit findings about a bundled or stale source can affect confidence while its intervals still cover the usage.
 
-This architecture favors accuracy and explicit failures over silent zero cost, broad default matching, or provider-specific shortcuts.
+## Verification
 
-## Storage Engine
-
-SQLite remains the local storage engine. tkstat is a single-writer incremental cache that benefits from transactional uniqueness checks and point updates. The measured report latency came from dynamic pricing validation and timezone conversion rather than SQLite aggregation; materialized costs address that bottleneck without adopting DuckDB's less natural incremental-write model.
+Check token normalization in [the domain pricing tests](../src/domain/pricing.rs). Check interval boundaries and catalog updates in [the database pricing tests](../src/db/pricing/tests.rs). Use the [pricing CLI tests](../tests/e2e_pricing.rs) and [cache tests](../tests/e2e_cache.rs) for strict numeric output, mixed coverage, and default table output. See the [catalog specification](pricing-catalog.md) for maintenance commands and coverage limits.

@@ -7,13 +7,13 @@ use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 
 #[derive(Clone)]
-enum ReportTimeZone {
+enum LocalTimeZone {
     Iana(Tz),
     System,
 }
 
 pub fn register_local_bucket_function(conn: &Connection) -> Result<()> {
-    register_bucket_function(conn, resolve_timezone())
+    register_bucket_function(conn, resolve_local_time_zone())
 }
 
 #[cfg(test)]
@@ -21,10 +21,10 @@ pub(crate) fn register_local_bucket_function_for_timezone(
     conn: &Connection,
     timezone: Tz,
 ) -> Result<()> {
-    register_bucket_function(conn, ReportTimeZone::Iana(timezone))
+    register_bucket_function(conn, LocalTimeZone::Iana(timezone))
 }
 
-fn register_bucket_function(conn: &Connection, timezone: ReportTimeZone) -> Result<()> {
+fn register_bucket_function(conn: &Connection, timezone: LocalTimeZone) -> Result<()> {
     let timezone = Arc::new(timezone);
     conn.create_scalar_function(
         "tkstat_local_bucket",
@@ -37,12 +37,10 @@ fn register_bucket_function(conn: &Connection, timezone: ReportTimeZone) -> Resu
                 .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?
                 .with_timezone(&Utc);
             match timezone.as_ref() {
-                ReportTimeZone::Iana(timezone) => {
+                LocalTimeZone::Iana(timezone) => {
                     Ok(format_bucket(timestamp.with_timezone(timezone), period))
                 }
-                ReportTimeZone::System => {
-                    Ok(format_bucket(timestamp.with_timezone(&Local), period))
-                }
+                LocalTimeZone::System => Ok(format_bucket(timestamp.with_timezone(&Local), period)),
             }
         },
     )
@@ -50,7 +48,7 @@ fn register_bucket_function(conn: &Connection, timezone: ReportTimeZone) -> Resu
     Ok(())
 }
 
-fn resolve_timezone() -> ReportTimeZone {
+fn resolve_local_time_zone() -> LocalTimeZone {
     let configured = std::env::var("TZ")
         .ok()
         .map(|value| value.trim_start_matches(':').to_string())
@@ -58,8 +56,8 @@ fn resolve_timezone() -> ReportTimeZone {
         .or_else(|| iana_time_zone::get_timezone().ok());
     configured
         .and_then(|name| name.parse::<Tz>().ok())
-        .map(ReportTimeZone::Iana)
-        .unwrap_or(ReportTimeZone::System)
+        .map(LocalTimeZone::Iana)
+        .unwrap_or(LocalTimeZone::System)
 }
 
 fn format_bucket<T: chrono::TimeZone>(timestamp: DateTime<T>, period: &str) -> String

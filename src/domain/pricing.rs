@@ -1,3 +1,5 @@
+//! Convert provider token counts into billable components before applying a rate.
+
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
@@ -160,7 +162,7 @@ impl std::str::FromStr for TokenCategory {
     }
 }
 
-/// Effective-dated price for one provider/model/category.
+/// Rate per million tokens for an exact pricing key. The start is inclusive and the end is exclusive.
 #[derive(Debug, Clone)]
 pub struct PricingInterval {
     pub provider: ProviderId,
@@ -729,18 +731,6 @@ mod tests {
 
         let components = billable_usage_components(&record);
         assert_eq!(components[0].dimensions.region.as_deref(), Some("us"));
-    }
-
-    #[test]
-    fn test_pricing_architecture_doc_defines_table_roles() {
-        let doc = include_str!("../../docs/pricing-architecture.md");
-        assert!(doc.contains("Cost calculation must use normalized billable usage components"));
-        assert!(
-            doc.contains("token_usage`: deduplicated request-level usage and display aggregates")
-        );
-        assert!(doc.contains("usage_billing_components`: normalized priced line items"));
-        assert!(doc.contains("pricing_intervals`: effective-dated rates"));
-        assert!(doc.contains("fail closed"));
     }
 
     fn assert_component(

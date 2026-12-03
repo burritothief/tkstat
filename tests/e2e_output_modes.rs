@@ -4,6 +4,36 @@ mod support;
 use support::*;
 
 #[test]
+fn documented_csv_matches_the_offline_report() {
+    let root = temp_root("documented-csv");
+    let database = root.join("usage.db");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude/api");
+    let report = run_tkstat(
+        &root,
+        [
+            "--db",
+            database.to_str().unwrap(),
+            "--data-dir",
+            fixture.to_str().unwrap(),
+            "--provider",
+            "claude",
+            "--utc",
+            "--csv",
+            "--columns",
+            "total,reqs,sessions",
+        ],
+    );
+    assert_success(&report);
+    let csv = std::str::from_utf8(&report.stdout).unwrap();
+    let specification = include_str!("../docs/command-interface.md").replace("\r\n", "\n");
+    assert!(
+        specification.contains(&format!("```csv\n{csv}```")),
+        "{csv}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn test_primary_report_output_modes_e2e() {
     let root = temp_root("primary-report-modes");
     let (projects, db) = setup_ingested_corpus(&root, "primary-report-modes");

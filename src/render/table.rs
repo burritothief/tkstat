@@ -5,11 +5,31 @@ use crate::render::columns::Column;
 const PERIOD_WIDTH: usize = 10;
 const COL_WIDTH: usize = 8;
 
-/// Render a vnstat-style ASCII table from aggregated rows.
+/// Render a table with an additive footer. This sums the session counts of the rows.
+/// For groups that can share sessions, use [`render_table_with_total`] with a query footer.
 pub fn render_table(
     provider_label: &str,
     period_name: &str,
     rows: &[AggregatedRow],
+    columns: &[Column],
+    filter_desc: Option<&str>,
+) -> String {
+    render_table_with_total(
+        provider_label,
+        period_name,
+        rows,
+        &AggregatedRow::sum(rows),
+        columns,
+        filter_desc,
+    )
+}
+
+/// Render rows and the footer from the same [`TableReport`](crate::db::query::TableReport).
+pub fn render_table_with_total(
+    provider_label: &str,
+    period_name: &str,
+    rows: &[AggregatedRow],
+    total: &AggregatedRow,
     columns: &[Column],
     filter_desc: Option<&str>,
 ) -> String {
@@ -21,13 +41,11 @@ pub fn render_table(
         );
     }
 
-    let total = AggregatedRow::sum(rows);
-    let col_widths = compute_col_widths(columns, rows, &total);
+    let col_widths = compute_col_widths(columns, rows, total);
     let period_width = compute_period_width(rows);
 
     let mut out = render::header(provider_label, period_name, filter_desc);
 
-    // Header row
     out.push_str(&format!(" {:period_width$}", ""));
     for (i, (col, &w)) in columns.iter().zip(&col_widths).enumerate() {
         if i > 0 {
@@ -40,7 +58,6 @@ pub fn render_table(
     let sep = build_separator(period_width, &col_widths);
     out.push_str(&sep);
 
-    // Data rows — group by date prefix for sub-daily periods
     let mut last_date_group: Option<&str> = None;
 
     for row in rows {
@@ -70,7 +87,7 @@ pub fn render_table(
     out.push_str(&sep);
     out.push_str(&format_data_row(
         "total",
-        &total,
+        total,
         columns,
         &col_widths,
         period_width,

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::db::pricing::{self, PricingAuditFinding};
@@ -9,6 +9,8 @@ use crate::ingest::{self, CodexAdapter, ProviderAdapter, ProviderSources};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SchemaStatus {
+    Unreadable(String),
+    Newer,
     Current,
     Old,
     Missing,
@@ -22,6 +24,7 @@ pub enum TableStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SourceStatus {
+    Unreadable(String),
     NotConfigured,
     Missing,
     Available,
@@ -96,6 +99,8 @@ pub struct PricingInventory {
     pub audit_findings: Vec<PricingAuditFinding>,
 }
 
+/// Inspect the supplied database connection and scan the configured source directories.
+/// Keep observations about missing data in the inventory so the doctor can report them together.
 pub fn gather_inventory(
     db_path: impl Into<PathBuf>,
     conn: &Connection,
@@ -112,8 +117,14 @@ pub fn gather_inventory(
 }
 
 impl DiagnosticsInventory {
+    /// Schema findings that make the doctor exit with a failure status.
     pub fn blocking_issues(&self) -> Vec<String> {
-        match self.schema.status {
+        match &self.schema.status {
+            SchemaStatus::Unreadable(error) => vec![format!("cannot read schema version: {error}")],
+            SchemaStatus::Newer => vec![format!(
+                "database schema is newer than supported version {}; upgrade tkstat",
+                self.schema.expected_version
+            )],
             SchemaStatus::Old => vec![format!(
                 "database schema version {} is older than expected version {}",
                 self.schema
@@ -132,7 +143,10 @@ impl DiagnosticsInventory {
             warnings.push("database schema is not initialized".into());
         }
         for provider in &self.providers {
-            match provider.status {
+            match &provider.status {
+                SourceStatus::Unreadable(error) => {
+                    warnings.push(format!("cannot scan {} source: {error}", provider.provider))
+                }
                 SourceStatus::Missing => {
                     warnings.push(format!("{} source path is missing", provider.provider));
                 }
@@ -165,17 +179,12 @@ impl DiagnosticsInventory {
 }
 
 fn schema_inventory(conn: &Connection) -> SchemaInventory {
-    let version = conn
-        .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .optional()
-        .ok()
-        .flatten();
-    let status = match version {
-        Some(version) if version >= SCHEMA_VERSION => SchemaStatus::Current,
-        Some(_) => SchemaStatus::Old,
-        None => SchemaStatus::Missing,
+    let (version, status) = match crate::db::schema::read_version(conn) {
+        Ok(Some(v)) if v == SCHEMA_VERSION => (Some(v), SchemaStatus::Current),
+        Ok(Some(v)) if v > SCHEMA_VERSION => (Some(v), SchemaStatus::Newer),
+        Ok(Some(v)) => (Some(v), SchemaStatus::Old),
+        Ok(None) => (None, SchemaStatus::Missing),
+        Err(error) => (None, SchemaStatus::Unreadable(error.to_string())),
     };
     SchemaInventory {
         status,
@@ -191,7 +200,7 @@ fn provider_inventories(sources: &ProviderSources) -> Vec<ProviderSourceInventor
             sources.claude_data_dir.as_deref(),
             |path| {
                 let adapter = ingest::ClaudeCodeAdapter::new(path);
-                adapter.discover().map(|files| files.len()).ok()
+                adapter.discover().map(|files| files.len())
             },
         ),
         provider_inventory(
@@ -199,7 +208,7 @@ fn provider_inventories(sources: &ProviderSources) -> Vec<ProviderSourceInventor
             sources.codex_home.as_deref(),
             |path| {
                 let adapter = CodexAdapter::new(path);
-                adapter.discover().map(|files| files.len()).ok()
+                adapter.discover().map(|files| files.len())
             },
         ),
     ]
@@ -208,7 +217,7 @@ fn provider_inventories(sources: &ProviderSources) -> Vec<ProviderSourceInventor
 fn provider_inventory(
     provider: &'static str,
     path: Option<&Path>,
-    discover: impl FnOnce(&Path) -> Option<usize>,
+    discover: impl FnOnce(&Path) -> anyhow::Result<usize>,
 ) -> ProviderSourceInventory {
     let Some(path) = path else {
         return ProviderSourceInventory {
@@ -228,11 +237,15 @@ fn provider_inventory(
         };
     }
 
+    let (status, discovered_files) = match discover(path) {
+        Ok(count) => (SourceStatus::Available, Some(count)),
+        Err(err) => (SourceStatus::Unreadable(format!("{err:#}")), None),
+    };
     ProviderSourceInventory {
         provider,
         path: Some(path.to_path_buf()),
-        status: SourceStatus::Available,
-        discovered_files: discover(path),
+        status,
+        discovered_files,
     }
 }
 

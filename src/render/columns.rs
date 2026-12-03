@@ -65,6 +65,7 @@ impl Column {
             Self::CachedInput => format_tokens(row.cached_input_tokens),
             Self::ReasoningOutput => format_tokens(row.reasoning_output_tokens),
             Self::Total => format_tokens(row.total_tokens),
+            Self::Cost if row.cost_unavailable => "N/A".into(),
             Self::Cost => format_cost(row.cost_usd),
             Self::Requests => row.request_count.to_string(),
             Self::Sessions => row.session_count.to_string(),

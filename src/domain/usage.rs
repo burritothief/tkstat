@@ -4,7 +4,7 @@ use std::fmt;
 
 use crate::domain::provider::ProviderId;
 
-/// Normalized model family for grouping and pricing lookup.
+/// Model family used for filtering. Pricing uses the exact model ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelFamily {
     Opus,
@@ -16,17 +16,17 @@ pub enum ModelFamily {
 }
 
 impl ModelFamily {
-    pub fn classify(s: &str) -> Self {
-        let s = s.to_ascii_lowercase();
-        if s.contains("opus") {
+    pub fn classify(model_id: &str) -> Self {
+        let model_id = model_id.to_ascii_lowercase();
+        if model_id.contains("opus") {
             Self::Opus
-        } else if s.contains("sonnet") {
+        } else if model_id.contains("sonnet") {
             Self::Sonnet
-        } else if s.contains("haiku") {
+        } else if model_id.contains("haiku") {
             Self::Haiku
-        } else if s.contains("fable") {
+        } else if model_id.contains("fable") {
             Self::Fable
-        } else if s.contains("mythos") {
+        } else if model_id.contains("mythos") {
             Self::Mythos
         } else {
             Self::Unknown
@@ -74,6 +74,7 @@ pub struct TokenRecord {
     pub session_id: String,
     pub uuid: String,
     pub timestamp: DateTime<Utc>,
+    /// Family used by the model filter. See [`Self::model_id`] for the provider identifier.
     pub model: ModelFamily,
     pub model_id: String,
     pub input_tokens: u64,
@@ -88,6 +89,7 @@ pub struct TokenRecord {
     pub speed: Option<String>,
     pub region: Option<String>,
     pub processing_mode: Option<String>,
+    /// Legacy storage field. Report queries read prices from the derived request cost cache.
     pub cost_usd: f64,
     pub project: String,
     pub source_file: String,
@@ -97,6 +99,7 @@ pub struct TokenRecord {
 /// A single row in an aggregated report.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AggregatedRow {
+    /// Group label in public output. This can be a time bucket, provider, project, or provider/model ID.
     pub period: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -112,12 +115,16 @@ pub struct AggregatedRow {
     pub reasoning_output_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    /// If true, some usage in this group has no applicable rate. Display the cost as unavailable.
+    #[serde(skip)]
+    pub cost_unavailable: bool,
     pub request_count: u64,
     pub session_count: u64,
 }
 
 impl AggregatedRow {
-    /// Compute a totals row by summing a slice of rows.
+    /// Sum the fields of the supplied rows. Session counts are additive only for disjoint sessions.
+    /// Use [`crate::db::query::query_table_report`] for a footer across overlapping groups.
     pub fn sum(rows: &[Self]) -> Self {
         let mut total = Self {
             period: "total".into(),
@@ -126,32 +133,33 @@ impl AggregatedRow {
             project: None,
             ..Default::default()
         };
-        for r in rows {
-            total.input_tokens += r.input_tokens;
-            total.output_tokens += r.output_tokens;
-            total.cache_creation_tokens += r.cache_creation_tokens;
-            total.cache_read_tokens += r.cache_read_tokens;
-            total.cached_input_tokens += r.cached_input_tokens;
-            total.reasoning_output_tokens += r.reasoning_output_tokens;
-            total.total_tokens += r.total_tokens;
-            total.cost_usd += r.cost_usd;
-            total.request_count += r.request_count;
-            total.session_count += r.session_count;
+        for row in rows {
+            total.input_tokens += row.input_tokens;
+            total.output_tokens += row.output_tokens;
+            total.cache_creation_tokens += row.cache_creation_tokens;
+            total.cache_read_tokens += row.cache_read_tokens;
+            total.cached_input_tokens += row.cached_input_tokens;
+            total.reasoning_output_tokens += row.reasoning_output_tokens;
+            total.total_tokens += row.total_tokens;
+            total.cost_unavailable |= row.cost_unavailable;
+            total.cost_usd += row.cost_usd;
+            total.request_count += row.request_count;
+            total.session_count += row.session_count;
         }
         total
     }
 }
 
 /// Format a token count for display: 0, 856, 52.3 K, 1.2 M, etc.
-pub fn format_tokens(n: u64) -> String {
-    match n {
+pub fn format_tokens(tokens: u64) -> String {
+    match tokens {
         0 => "0".into(),
-        1..=999 => format!("{n}"),
-        1_000..=99_999 => format!("{:.1} K", n as f64 / 1_000.0),
-        100_000..=999_999 => format!("{} K", n / 1_000),
-        1_000_000..=99_999_999 => format!("{:.1} M", n as f64 / 1_000_000.0),
-        100_000_000..=999_999_999 => format!("{} M", n / 1_000_000),
-        _ => format!("{:.1} B", n as f64 / 1_000_000_000.0),
+        1..=999 => format!("{tokens}"),
+        1_000..=99_999 => format!("{:.1} K", tokens as f64 / 1_000.0),
+        100_000..=999_999 => format!("{} K", tokens / 1_000),
+        1_000_000..=99_999_999 => format!("{:.1} M", tokens as f64 / 1_000_000.0),
+        100_000_000..=999_999_999 => format!("{} M", tokens / 1_000_000),
+        _ => format!("{:.1} B", tokens as f64 / 1_000_000_000.0),
     }
 }
 

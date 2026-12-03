@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -39,8 +39,8 @@ struct CodexUsage {
     reasoning_output_tokens: u64,
 }
 
-#[derive(Debug, Default)]
-struct CodexSessionState {
+#[derive(Debug, Default, Clone, serde::Serialize, Deserialize)]
+pub struct CodexSessionState {
     session_id: Option<String>,
     cwd: Option<String>,
     model_id: Option<String>,
@@ -50,36 +50,40 @@ struct CodexSessionState {
 /// Walk a Codex home directory and find session JSONL files.
 pub fn discover_session_files(codex_home: &Path) -> Result<Vec<SourceFile>> {
     let sessions_dir = codex_home.join("sessions");
-    if !sessions_dir.is_dir() {
+    if !sessions_dir
+        .try_exists()
+        .with_context(|| format!("checking {}", sessions_dir.display()))?
+    {
         return Ok(Vec::new());
     }
+    anyhow::ensure!(
+        sessions_dir.is_dir(),
+        "expected a directory at {}",
+        sessions_dir.display()
+    );
 
     let mut files = Vec::new();
-    for entry in WalkDir::new(&sessions_dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in WalkDir::new(&sessions_dir).follow_links(false) {
+        let entry = entry?;
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "jsonl")
-            && let Some(file) = source_file(path)
-        {
-            files.push(file);
+        if path.extension().is_some_and(|e| e == "jsonl") {
+            files.push(
+                source_file(path)
+                    .with_context(|| format!("reading metadata for {}", path.display()))?,
+            );
         }
     }
     Ok(files)
 }
 
-fn source_file(path: &Path) -> Option<SourceFile> {
-    let meta = std::fs::metadata(path).ok()?;
+fn source_file(path: &Path) -> Result<SourceFile> {
+    let meta = std::fs::metadata(path)?;
     let mtime_secs = meta
-        .modified()
-        .ok()?
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()?
+        .modified()?
+        .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs() as i64;
 
-    Some(SourceFile {
+    Ok(SourceFile {
         path: path.to_path_buf(),
         project_name: "unknown".into(),
         is_subagent: false,
@@ -88,7 +92,8 @@ fn source_file(path: &Path) -> Option<SourceFile> {
     })
 }
 
-/// Parse a Codex session JSONL file starting at the given byte offset.
+/// Replay the file to recover session context. Emit records whose lines start at or after `offset`.
+/// This path also handles checkpoints saved before parser context was available.
 pub fn parse_session_file(path: &Path, offset: u64, file_info: &SourceFile) -> Result<ParsedFile> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut buf = Vec::new();
@@ -96,37 +101,62 @@ pub fn parse_session_file(path: &Path, offset: u64, file_info: &SourceFile) -> R
     Ok(parse_session_bytes_incremental(&buf, offset, file_info))
 }
 
-/// Parse raw Codex JSONL bytes into token records.
-pub fn parse_session_bytes(bytes: &[u8], file_info: &SourceFile) -> Vec<TokenRecord> {
-    parse_session_lines(bytes, 0, file_info).records
+pub(super) fn resume_session_file(
+    file_info: &SourceFile,
+    offset: u64,
+    state: CodexSessionState,
+) -> Result<ParsedFile> {
+    let mut file = File::open(&file_info.path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let end = jsonl::safe_prefix_len::<CodexEntry>(&bytes);
+    let mut parsed = parse_session_lines(&bytes[..end], 0, file_info, state);
+    parsed.safe_byte_offset += offset;
+    Ok(parsed)
 }
 
-/// Parse Codex JSONL bytes while preserving a trailing incomplete line.
+/// Parse raw Codex JSONL bytes into token records.
+pub fn parse_session_bytes(bytes: &[u8], file_info: &SourceFile) -> Vec<TokenRecord> {
+    parse_session_lines(bytes, 0, file_info, CodexSessionState::default()).records
+}
+
+/// Read complete records from the start of a buffer. Earlier lines supply session context.
+/// Emit token counts only for lines that start at or after `first_record_offset`.
 pub fn parse_session_bytes_incremental(
     bytes: &[u8],
-    emit_after_offset: u64,
+    first_record_offset: u64,
     file_info: &SourceFile,
 ) -> ParsedFile {
     let safe_len = jsonl::safe_prefix_len::<CodexEntry>(bytes);
-    parse_session_lines(&bytes[..safe_len], emit_after_offset, file_info)
+    parse_session_lines(
+        &bytes[..safe_len],
+        first_record_offset,
+        file_info,
+        CodexSessionState::default(),
+    )
 }
 
-fn parse_session_lines(bytes: &[u8], emit_after_offset: u64, file_info: &SourceFile) -> ParsedFile {
-    let mut state = CodexSessionState::default();
-    let mut seen: HashMap<String, TokenRecord> = HashMap::new();
-    let mut line_start = 0usize;
+fn parse_session_lines(
+    bytes: &[u8],
+    first_record_offset: u64,
+    file_info: &SourceFile,
+    mut state: CodexSessionState,
+) -> ParsedFile {
+    let mut records_by_request: HashMap<String, TokenRecord> = HashMap::new();
+    let mut line_start_offset = 0usize;
     let mut parse_errors = 0;
 
     for line in bytes.split(|&b| b == b'\n') {
         if line.is_empty() {
-            line_start += 1;
+            line_start_offset += 1;
             continue;
         }
         let entry: CodexEntry = match serde_json::from_slice(line) {
             Ok(entry) => entry,
             Err(_) => {
                 parse_errors += 1;
-                line_start += line.len() + 1;
+                line_start_offset += line.len() + 1;
                 continue;
             }
         };
@@ -135,19 +165,22 @@ fn parse_session_lines(bytes: &[u8], emit_after_offset: u64, file_info: &SourceF
             "session_meta" => update_from_session_meta(&mut state, &entry.payload),
             "turn_context" => update_from_turn_context(&mut state, &entry.payload),
             "event_msg" => {
-                if line_start as u64 >= emit_after_offset
+                if line_start_offset as u64 >= first_record_offset
                     && let Some(record) = token_count_record(&state, entry, file_info)
                 {
-                    seen.entry(record.request_id.clone()).or_insert(record);
+                    records_by_request
+                        .entry(record.request_id.clone())
+                        .or_insert(record);
                 }
             }
             _ => {}
         }
-        line_start += line.len() + 1;
+        line_start_offset += line.len() + 1;
     }
 
     ParsedFile {
-        records: seen.into_values().collect(),
+        records: records_by_request.into_values().collect(),
+        parser_context: Some(state),
         safe_byte_offset: bytes.len() as u64,
         parse_errors,
     }
@@ -199,7 +232,7 @@ fn token_count_record(
     let model_id = state.model_id.clone()?;
     let usage_value = usage_value(&entry.payload)?;
     let usage = parse_usage(usage_value)?;
-    let processing_mode = jsonl::first_present([
+    let processing_mode = jsonl::first_nonempty_string([
         string_at(usage_value, &["processing_mode"]),
         string_at(&entry.payload, &["info", "processing_mode"]),
         string_at(&entry.payload, &["processing_mode"]),
@@ -211,6 +244,7 @@ fn token_count_record(
         .session_id
         .clone()
         .or_else(|| session_id_from_path(&file_info.path))?;
+    // Codex token-count events lack a request ID. This key must survive a replay of the file.
     let request_id = format!(
         "{}:{}:{}:{}:{}:{}:{}",
         session_id,
@@ -298,11 +332,11 @@ fn string_at(value: &Value, path: &[&str]) -> Option<String> {
 
 fn session_id_from_path(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_string_lossy();
-    if stem.len() >= 36 {
-        let suffix = &stem[stem.len() - 36..];
-        if suffix.chars().filter(|&c| c == '-').count() == 4 {
-            return Some(suffix.to_string());
-        }
+    if let Some(start) = stem.len().checked_sub(36)
+        && let Some(suffix) = stem.get(start..)
+        && suffix.bytes().filter(|&byte| byte == b'-').count() == 4
+    {
+        return Some(suffix.to_string());
     }
     Some(stem.to_string())
 }
@@ -329,6 +363,20 @@ mod tests {
             size_bytes: 0,
             mtime_secs: 0,
         }
+    }
+
+    #[test]
+    fn session_id_falls_back_to_the_full_unicode_stem() {
+        let stem = format!("é{}", "a".repeat(35));
+        let path = PathBuf::from(format!("{stem}.jsonl"));
+        assert_eq!(session_id_from_path(&path).as_deref(), Some(stem.as_str()));
+    }
+
+    #[test]
+    fn session_id_uses_the_rollout_filename_suffix() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let path = PathBuf::from(format!("rollout-2026-01-01-{id}.jsonl"));
+        assert_eq!(session_id_from_path(&path).as_deref(), Some(id));
     }
 
     fn session_meta() -> &'static str {
