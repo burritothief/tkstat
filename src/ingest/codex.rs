@@ -332,11 +332,11 @@ fn string_at(value: &Value, path: &[&str]) -> Option<String> {
 
 fn session_id_from_path(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_string_lossy();
-    if stem.len() >= 36 {
-        let suffix = &stem[stem.len() - 36..];
-        if suffix.chars().filter(|&c| c == '-').count() == 4 {
-            return Some(suffix.to_string());
-        }
+    if let Some(start) = stem.len().checked_sub(36)
+        && let Some(suffix) = stem.get(start..)
+        && suffix.bytes().filter(|&byte| byte == b'-').count() == 4
+    {
+        return Some(suffix.to_string());
     }
     Some(stem.to_string())
 }
@@ -363,6 +363,20 @@ mod tests {
             size_bytes: 0,
             mtime_secs: 0,
         }
+    }
+
+    #[test]
+    fn session_id_falls_back_to_the_full_unicode_stem() {
+        let stem = format!("é{}", "a".repeat(35));
+        let path = PathBuf::from(format!("{stem}.jsonl"));
+        assert_eq!(session_id_from_path(&path).as_deref(), Some(stem.as_str()));
+    }
+
+    #[test]
+    fn session_id_uses_the_rollout_filename_suffix() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let path = PathBuf::from(format!("rollout-2026-01-01-{id}.jsonl"));
+        assert_eq!(session_id_from_path(&path).as_deref(), Some(id));
     }
 
     fn session_meta() -> &'static str {
