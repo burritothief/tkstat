@@ -32,11 +32,6 @@ pub fn discover_jsonl_files(data_dir: &Path) -> Result<Vec<SourceFile>> {
     Ok(files)
 }
 
-/// Extract project name, session ID, and subagent status from a JSONL path.
-///
-/// Expected patterns:
-///   ~/.claude/projects/{project-dir}/{uuid}.jsonl
-///   ~/.claude/projects/{project-dir}/{uuid}/subagents/{agent-id}.jsonl
 fn parse_file_metadata(path: &Path) -> Result<SourceFile> {
     let meta = std::fs::metadata(path)?;
     let size_bytes = meta.len();

@@ -92,7 +92,8 @@ fn source_file(path: &Path) -> Result<SourceFile> {
     })
 }
 
-/// Parse a Codex session JSONL file starting at the given byte offset.
+/// Replay the file to recover session context. Emit records whose lines start at or after `offset`.
+/// This path also handles checkpoints saved before parser context was available.
 pub fn parse_session_file(path: &Path, offset: u64, file_info: &SourceFile) -> Result<ParsedFile> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut buf = Vec::new();
@@ -120,16 +121,17 @@ pub fn parse_session_bytes(bytes: &[u8], file_info: &SourceFile) -> Vec<TokenRec
     parse_session_lines(bytes, 0, file_info, CodexSessionState::default()).records
 }
 
-/// Parse Codex JSONL bytes while preserving a trailing incomplete line.
+/// Read complete records from the start of a buffer. Earlier lines supply session context.
+/// Emit token counts only for lines that start at or after `first_record_offset`.
 pub fn parse_session_bytes_incremental(
     bytes: &[u8],
-    emit_after_offset: u64,
+    first_record_offset: u64,
     file_info: &SourceFile,
 ) -> ParsedFile {
     let safe_len = jsonl::safe_prefix_len::<CodexEntry>(bytes);
     parse_session_lines(
         &bytes[..safe_len],
-        emit_after_offset,
+        first_record_offset,
         file_info,
         CodexSessionState::default(),
     )
@@ -137,24 +139,24 @@ pub fn parse_session_bytes_incremental(
 
 fn parse_session_lines(
     bytes: &[u8],
-    emit_after_offset: u64,
+    first_record_offset: u64,
     file_info: &SourceFile,
     mut state: CodexSessionState,
 ) -> ParsedFile {
-    let mut seen: HashMap<String, TokenRecord> = HashMap::new();
-    let mut line_start = 0usize;
+    let mut records_by_request: HashMap<String, TokenRecord> = HashMap::new();
+    let mut line_start_offset = 0usize;
     let mut parse_errors = 0;
 
     for line in bytes.split(|&b| b == b'\n') {
         if line.is_empty() {
-            line_start += 1;
+            line_start_offset += 1;
             continue;
         }
         let entry: CodexEntry = match serde_json::from_slice(line) {
             Ok(entry) => entry,
             Err(_) => {
                 parse_errors += 1;
-                line_start += line.len() + 1;
+                line_start_offset += line.len() + 1;
                 continue;
             }
         };
@@ -163,19 +165,21 @@ fn parse_session_lines(
             "session_meta" => update_from_session_meta(&mut state, &entry.payload),
             "turn_context" => update_from_turn_context(&mut state, &entry.payload),
             "event_msg" => {
-                if line_start as u64 >= emit_after_offset
+                if line_start_offset as u64 >= first_record_offset
                     && let Some(record) = token_count_record(&state, entry, file_info)
                 {
-                    seen.entry(record.request_id.clone()).or_insert(record);
+                    records_by_request
+                        .entry(record.request_id.clone())
+                        .or_insert(record);
                 }
             }
             _ => {}
         }
-        line_start += line.len() + 1;
+        line_start_offset += line.len() + 1;
     }
 
     ParsedFile {
-        records: seen.into_values().collect(),
+        records: records_by_request.into_values().collect(),
         parser_context: Some(state),
         safe_byte_offset: bytes.len() as u64,
         parse_errors,
@@ -228,7 +232,7 @@ fn token_count_record(
     let model_id = state.model_id.clone()?;
     let usage_value = usage_value(&entry.payload)?;
     let usage = parse_usage(usage_value)?;
-    let processing_mode = jsonl::first_present([
+    let processing_mode = jsonl::first_nonempty_string([
         string_at(usage_value, &["processing_mode"]),
         string_at(&entry.payload, &["info", "processing_mode"]),
         string_at(&entry.payload, &["processing_mode"]),
@@ -240,6 +244,7 @@ fn token_count_record(
         .session_id
         .clone()
         .or_else(|| session_id_from_path(&file_info.path))?;
+    // Codex token-count events lack a request ID. This key must survive a replay of the file.
     let request_id = format!(
         "{}:{}:{}:{}:{}:{}:{}",
         session_id,

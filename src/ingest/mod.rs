@@ -1,3 +1,5 @@
+//! Provider discovery, parsing, and transactional updates to the usage cache.
+
 pub mod claude;
 pub mod codex;
 mod jsonl;
@@ -16,7 +18,9 @@ use crate::ingest::walker::SourceFile;
 #[derive(Debug, Clone)]
 pub struct ParsedFile {
     pub records: Vec<TokenRecord>,
+    /// Byte position immediately after the complete prefix. Resume reading at this position.
     pub safe_byte_offset: u64,
+    /// Session context at the same offset. Commit both values with the observed requests.
     pub parser_context: Option<codex::CodexSessionState>,
     pub parse_errors: u64,
 }
@@ -26,6 +30,7 @@ pub trait ProviderAdapter {
     fn provider(&self) -> ProviderId;
     fn discover(&self) -> Result<Vec<SourceFile>>;
     fn parse_file(&self, path: &Path, offset: u64, file_info: &SourceFile) -> Result<ParsedFile>;
+    /// Read from the saved byte offset. Stateful adapters can restore the context for that offset.
     fn resume(&self, file: &SourceFile, offset: u64, _context: Option<&str>) -> Result<ParsedFile> {
         self.parse_file(&file.path, offset, file)
     }
@@ -33,13 +38,13 @@ pub trait ProviderAdapter {
 
 /// Claude Code JSONL provider adapter.
 pub struct ClaudeCodeAdapter {
-    data_dir: PathBuf,
+    projects_dir: PathBuf,
 }
 
 impl ClaudeCodeAdapter {
-    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(projects_dir: impl Into<PathBuf>) -> Self {
         Self {
-            data_dir: data_dir.into(),
+            projects_dir: projects_dir.into(),
         }
     }
 }
@@ -50,7 +55,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
     }
 
     fn discover(&self) -> Result<Vec<SourceFile>> {
-        walker::discover_jsonl_files(&self.data_dir)
+        walker::discover_jsonl_files(&self.projects_dir)
     }
 
     fn parse_file(&self, path: &Path, offset: u64, file_info: &SourceFile) -> Result<ParsedFile> {
@@ -154,8 +159,8 @@ impl IngestReport {
     }
 }
 
-/// Run the full ingestion pipeline: walk → parse → dedup → insert.
-/// Returns the number of new records inserted.
+/// Synchronize selected sources and return the number of new request IDs.
+/// A replacement for an existing Claude request contributes zero to this count.
 pub fn sync(
     db: &Database,
     sources: &ProviderSources,
@@ -165,7 +170,10 @@ pub fn sync(
     Ok(sync_with_report(db, sources, provider, force)?.inserted_records())
 }
 
-/// Run the full ingestion pipeline and return provider-level status metadata.
+/// Synchronize the selected providers in one transaction. `None` selects all providers.
+///
+/// On an incremental sync, inspect the report for skipped files and malformed records.
+/// A forced rebuild rolls back the selected providers together if a scan fails.
 pub fn sync_with_report(
     db: &Database,
     sources: &ProviderSources,
@@ -253,7 +261,7 @@ fn sync_source(
     }
 
     let files = adapter.discover()?;
-    let states = if force {
+    let checkpoints = if force {
         if files.is_empty() && has_cached_usage(tx, provider)? {
             anyhow::bail!(
                 "cannot rebuild {provider}: no source files found; retained cached usage"
@@ -289,21 +297,21 @@ fn sync_source(
     let mut findings = Vec::new();
 
     for file in &files {
-        let state = states.get(&file.path).cloned();
+        let checkpoint = checkpoints.get(&file.path);
 
-        if let Some(ref st) = state
-            && st.size_bytes >= 0
-            && st.size_bytes as u64 == file.size_bytes
-            && st.mtime_secs == file.mtime_secs
-            && st.last_byte_offset >= st.size_bytes
+        if let Some(saved) = checkpoint
+            && saved.size_bytes >= 0
+            && saved.size_bytes as u64 == file.size_bytes
+            && saved.mtime_secs == file.mtime_secs
+            && saved.last_byte_offset >= saved.size_bytes
         {
             continue;
         }
 
-        let offset = match &state {
-            Some(st) => {
-                let stored_offset = st.last_byte_offset.max(0) as u64;
-                let stored_size = st.size_bytes.max(0) as u64;
+        let offset = match checkpoint {
+            Some(saved) => {
+                let stored_offset = saved.last_byte_offset.max(0) as u64;
+                let stored_size = saved.size_bytes.max(0) as u64;
                 if file.size_bytes < stored_offset || file.size_bytes < stored_size {
                     0
                 } else if file.size_bytes > stored_offset {
@@ -318,7 +326,7 @@ fn sync_source(
         let parsed = match adapter.resume(
             file,
             offset,
-            state.as_ref().and_then(|s| s.parser_context.as_deref()),
+            checkpoint.and_then(|saved| saved.parser_context.as_deref()),
         ) {
             Ok(parsed) => parsed,
             Err(err) if force => {

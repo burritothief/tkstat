@@ -25,6 +25,8 @@ pub struct BudgetWarning {
     pub threshold_usd: f64,
 }
 
+/// Spending in an inclusive calendar range. The top provider, model, and project
+/// are ranked by token count.
 #[derive(Debug, Clone, Serialize)]
 pub struct BudgetReportRow {
     pub label: String,

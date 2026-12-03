@@ -99,6 +99,8 @@ pub struct PricingInventory {
     pub audit_findings: Vec<PricingAuditFinding>,
 }
 
+/// Inspect the supplied database connection and scan the configured source directories.
+/// Keep observations about missing data in the inventory so the doctor can report them together.
 pub fn gather_inventory(
     db_path: impl Into<PathBuf>,
     conn: &Connection,
@@ -115,6 +117,7 @@ pub fn gather_inventory(
 }
 
 impl DiagnosticsInventory {
+    /// Schema findings that make the doctor exit with a failure status.
     pub fn blocking_issues(&self) -> Vec<String> {
         match &self.schema.status {
             SchemaStatus::Unreadable(error) => vec![format!("cannot read schema version: {error}")],

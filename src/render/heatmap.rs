@@ -105,8 +105,12 @@ pub fn render_heatmap_with_today_and_color(
     let start = start_month - TimeDelta::days(start_month.weekday().num_days_from_sunday() as i64);
     let end = end_month + TimeDelta::days(6 - end_month.weekday().num_days_from_sunday() as i64);
 
-    let max_val = by_date.values().cloned().fold(0.0f64, f64::max);
-    let log_max = if max_val > 1.0 { max_val.ln() } else { 1.0 };
+    let max_day_value = by_date.values().cloned().fold(0.0f64, f64::max);
+    let log_max = if max_day_value > 1.0 {
+        max_day_value.ln()
+    } else {
+        1.0
+    };
 
     let label_pad = "     ";
     let mut out = format!(" {provider_label} / heatmap ({metric_label})\n\n");
@@ -150,14 +154,14 @@ pub fn render_heatmap_with_today_and_color(
         let dow_offset = weekday.num_days_from_sunday() as i64;
         let mut day = start + TimeDelta::days(dow_offset);
         while day <= end {
-            let val = by_date.get(&day).copied().unwrap_or(0.0);
-            if val <= 0.0 {
+            let day_value = by_date.get(&day).copied().unwrap_or(0.0);
+            if day_value <= 0.0 {
                 out.push_str(EMPTY);
             } else {
-                let t = if val >= max_val {
+                let t = if day_value >= max_day_value {
                     1.0
                 } else {
-                    val.ln() / log_max
+                    day_value.ln() / log_max
                 };
                 let (r, g, b) = interpolate_color(t.max(0.0));
                 out.push_str(&colored_block(r, g, b, color));

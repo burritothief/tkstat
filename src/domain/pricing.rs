@@ -1,3 +1,5 @@
+//! Convert provider token counts into billable components before applying a rate.
+
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
@@ -160,7 +162,7 @@ impl std::str::FromStr for TokenCategory {
     }
 }
 
-/// Effective-dated price for one provider/model/category.
+/// Rate per million tokens for an exact pricing key. The start is inclusive and the end is exclusive.
 #[derive(Debug, Clone)]
 pub struct PricingInterval {
     pub provider: ProviderId,

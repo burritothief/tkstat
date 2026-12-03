@@ -1,3 +1,5 @@
+//! Format report data for the terminal and for machine-readable output.
+
 pub mod budget;
 pub mod chart;
 pub mod columns;

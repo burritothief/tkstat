@@ -1,3 +1,5 @@
+//! Schema creation and upgrades. The version changes in the same transaction as the data.
+
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -132,6 +134,7 @@ fn supported_version(conn: &Connection) -> Result<Option<i64>> {
 }
 
 pub(crate) fn migrate(conn: &Connection, seed_new: bool) -> Result<()> {
+    // Switching journal mode can modify the file. Reject a newer schema first.
     supported_version(conn)?;
     conn.execute_batch(
         "PRAGMA foreign_keys=ON;

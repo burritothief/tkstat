@@ -1,3 +1,5 @@
+//! Installation, lookup, and audit of effective-dated provider rates.
+
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rusqlite::{Connection, types::ValueRef};

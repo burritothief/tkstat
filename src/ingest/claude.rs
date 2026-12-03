@@ -65,8 +65,8 @@ struct JsonlCacheCreation {
     ephemeral_1h_input_tokens: u64,
 }
 
-/// Parse a JSONL file starting at the given byte offset.
-/// Returns deduplicated TokenRecords (one per request_id, keeping max output_tokens).
+/// Parse a Claude log from a byte offset. Keep the largest output count for each request ID.
+/// The returned checkpoint is an absolute offset in the file.
 pub fn parse_jsonl_file(path: &Path, offset: u64, file_info: &SourceFile) -> Result<ParsedFile> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
 
@@ -86,12 +86,12 @@ pub fn parse_jsonl_file(path: &Path, offset: u64, file_info: &SourceFile) -> Res
     })
 }
 
-/// Parse raw JSONL bytes into deduplicated TokenRecords.
+/// Parse complete Claude entries and return one observation per request ID.
 pub fn parse_jsonl_bytes(bytes: &[u8], file_info: &SourceFile) -> Vec<TokenRecord> {
     parse_jsonl_lines(bytes.split(|&b| b == b'\n'), file_info)
 }
 
-/// Parse raw JSONL bytes that may end with an incomplete trailing line.
+/// Parse the complete prefix of a buffer. The returned offset is relative to the start of the buffer.
 pub fn parse_jsonl_bytes_incremental(bytes: &[u8], file_info: &SourceFile) -> ParsedFile {
     let safe_len = jsonl::safe_prefix_len::<JsonlEntry>(bytes);
     let parsed = parse_jsonl_lines_with_errors(bytes[..safe_len].split(|&b| b == b'\n'), file_info);
@@ -119,7 +119,7 @@ fn parse_jsonl_lines_with_errors<'a>(
     lines: impl IntoIterator<Item = &'a [u8]>,
     file_info: &SourceFile,
 ) -> ParsedLines {
-    let mut seen: HashMap<String, TokenRecord> = HashMap::new();
+    let mut records_by_request: HashMap<String, TokenRecord> = HashMap::new();
     let mut parse_errors = 0;
 
     for line in lines {
@@ -139,16 +139,18 @@ fn parse_jsonl_lines_with_errors<'a>(
             continue;
         }
 
-        let Some(msg) = entry.message else { continue };
-        let Some(usage) = msg.usage else { continue };
+        let Some(message) = entry.message else {
+            continue;
+        };
+        let Some(usage) = message.usage else { continue };
         let Some(ref request_id) = entry.request_id else {
             continue;
         };
         if request_id.is_empty() {
             continue;
         }
-        let model_str = msg.model.unwrap_or_default();
-        if model_str.is_empty() || model_str == "<synthetic>" {
+        let model_id = message.model.unwrap_or_default();
+        if model_id.is_empty() || model_id == "<synthetic>" {
             continue;
         }
         let Some(timestamp) = entry.timestamp else {
@@ -170,11 +172,17 @@ fn parse_jsonl_lines_with_errors<'a>(
         } else {
             split_cache_creation_tokens
         };
-        let service_tier =
-            jsonl::first_present([usage.service_tier, msg.service_tier, entry.service_tier]);
-        let speed = jsonl::first_present([usage.speed, msg.speed, entry.speed]);
-        let region =
-            jsonl::first_present([usage.inference_geo, msg.inference_geo, entry.inference_geo]);
+        let service_tier = jsonl::first_nonempty_string([
+            usage.service_tier,
+            message.service_tier,
+            entry.service_tier,
+        ]);
+        let speed = jsonl::first_nonempty_string([usage.speed, message.speed, entry.speed]);
+        let region = jsonl::first_nonempty_string([
+            usage.inference_geo,
+            message.inference_geo,
+            entry.inference_geo,
+        ]);
 
         let record = TokenRecord {
             provider: ProviderId::ClaudeCode,
@@ -182,8 +190,8 @@ fn parse_jsonl_lines_with_errors<'a>(
             session_id: entry.session_id.unwrap_or_default(),
             uuid: entry.uuid.unwrap_or_default(),
             timestamp,
-            model: ModelFamily::classify(&model_str),
-            model_id: model_str,
+            model: ModelFamily::classify(&model_id),
+            model_id,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cache_creation_tokens,
@@ -202,7 +210,8 @@ fn parse_jsonl_lines_with_errors<'a>(
             is_subagent: file_info.is_subagent,
         };
 
-        seen.entry(request_id.clone())
+        records_by_request
+            .entry(request_id.clone())
             .and_modify(|existing| {
                 if record.output_tokens > existing.output_tokens {
                     *existing = record.clone();
@@ -212,7 +221,7 @@ fn parse_jsonl_lines_with_errors<'a>(
     }
 
     ParsedLines {
-        records: seen.into_values().collect(),
+        records: records_by_request.into_values().collect(),
         parse_errors,
     }
 }

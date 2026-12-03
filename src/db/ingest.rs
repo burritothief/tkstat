@@ -6,8 +6,9 @@ use crate::db::{ensure_non_empty, u64_to_sql_i64};
 use crate::domain::timestamp::format_utc_rfc3339;
 use crate::domain::usage::TokenRecord;
 
-/// Batch insert records, ignoring only duplicate provider/request_id source events.
-/// Returns the count of newly inserted rows.
+/// Store the requests and their billing components in one transaction.
+/// A Claude observation replaces an existing request only when its output count increases.
+/// Return the number of new request IDs, excluding replacements.
 pub fn batch_insert(conn: &Connection, records: &[TokenRecord]) -> Result<usize> {
     if records.is_empty() {
         return Ok(0);
@@ -32,7 +33,7 @@ pub(crate) fn insert_in_transaction(
     )?;
 
     {
-        let mut stmt = tx.prepare_cached(
+        let mut insert_request = tx.prepare_cached(
             "INSERT INTO token_usage
                 (provider, request_id, session_id, uuid, timestamp, model_family, model_id,
                  input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
@@ -40,55 +41,60 @@ pub(crate) fn insert_in_transaction(
                  cost_usd, project, source_file, is_subagent)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) ON CONFLICT(provider, request_id) DO NOTHING",
         )?;
-        let mut component_stmt = tx.prepare_cached(
+        let mut delete_smaller_observation = tx.prepare_cached(
+            "DELETE FROM token_usage WHERE provider = ?1 AND request_id = ?2 AND output_tokens < ?3",
+        )?;
+        let mut insert_component = tx.prepare_cached(
             "INSERT INTO usage_billing_components
                 (usage_id, provider, request_id, model_id, timestamp, token_category, tokens,
                  service_tier, speed, region, processing_mode, source_detail, component_ordinal)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
 
-        for r in records {
-            validate_record(r)?;
+        for record in records {
+            validate_record(record)?;
             // A streaming Claude request can finish after the previous sync.
             // Reinsert the winning observation so components and cost share its new usage id.
-            let replaced = if r.provider == crate::domain::provider::ProviderId::ClaudeCode {
-                let changed = tx.prepare_cached(
-                    "DELETE FROM token_usage WHERE provider=?1 AND request_id=?2 AND output_tokens < ?3",
-                )?.execute(rusqlite::params![r.provider.as_str(), r.request_id, u64_to_sql_i64("output_tokens", r.output_tokens)?])?;
-                if changed > 0 {
+            let replaced = if record.provider == crate::domain::provider::ProviderId::ClaudeCode {
+                let deleted = delete_smaller_observation.execute(rusqlite::params![
+                    record.provider.as_str(),
+                    record.request_id,
+                    u64_to_sql_i64("output_tokens", record.output_tokens)?,
+                ])?;
+                if deleted > 0 {
                     tx.execute(
                         "DELETE FROM usage_billing_components WHERE provider=?1 AND request_id=?2",
-                        rusqlite::params![r.provider.as_str(), r.request_id],
+                        rusqlite::params![record.provider.as_str(), record.request_id],
                     )?;
                 }
-                changed > 0
+                deleted > 0
             } else {
                 false
             };
-            let changed = stmt.execute(rusqlite::params![
-                r.provider.as_str(),
-                r.request_id,
-                r.session_id,
-                r.uuid,
-                format_utc_rfc3339(r.timestamp),
-                r.model.as_str(),
-                r.model_id,
-                u64_to_sql_i64("input_tokens", r.input_tokens)?,
-                u64_to_sql_i64("output_tokens", r.output_tokens)?,
-                u64_to_sql_i64("cache_creation_tokens", r.cache_creation_tokens)?,
-                u64_to_sql_i64("cache_read_tokens", r.cache_read_tokens)?,
-                u64_to_sql_i64("cached_input_tokens", r.cached_input_tokens)?,
-                u64_to_sql_i64("reasoning_output_tokens", r.reasoning_output_tokens)?,
-                r.cost_usd,
-                r.project,
-                r.source_file,
-                r.is_subagent as i32,
+            let changed = insert_request.execute(rusqlite::params![
+                record.provider.as_str(),
+                record.request_id,
+                record.session_id,
+                record.uuid,
+                format_utc_rfc3339(record.timestamp),
+                record.model.as_str(),
+                record.model_id,
+                u64_to_sql_i64("input_tokens", record.input_tokens)?,
+                u64_to_sql_i64("output_tokens", record.output_tokens)?,
+                u64_to_sql_i64("cache_creation_tokens", record.cache_creation_tokens)?,
+                u64_to_sql_i64("cache_read_tokens", record.cache_read_tokens)?,
+                u64_to_sql_i64("cached_input_tokens", record.cached_input_tokens)?,
+                u64_to_sql_i64("reasoning_output_tokens", record.reasoning_output_tokens)?,
+                record.cost_usd,
+                record.project,
+                record.source_file,
+                record.is_subagent as i32,
             ])?;
             if changed == 0 {
                 continue;
             }
             let usage_id = tx.last_insert_rowid();
-            insert_billing_components(&mut component_stmt, usage_id, r)?;
+            insert_billing_components(&mut insert_component, usage_id, record)?;
             inserted_id_range = Some(match inserted_id_range {
                 Some((first, _)) => (first, usage_id),
                 None => (usage_id, usage_id),

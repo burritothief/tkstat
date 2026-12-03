@@ -9,32 +9,34 @@ use chrono::{Datelike, Local, NaiveDate, Utc};
 use rusqlite::{Connection, OpenFlags};
 
 use tkstat::budget::{BudgetPeriod, BudgetReportRow, BudgetWarning, evaluate_budget_rows};
-use tkstat::cli::{ChartMetric, Cli, Command, CommandKind, OutputFormat, OutputMode, ProviderArg};
+use tkstat::cli::{
+    ChartMetric, Cli, CommandAction, OutputFormat, OutputMode, ProviderSelection, ResolvedCommand,
+};
 use tkstat::domain::period::{ReportTimeZone, TimePeriod};
 use tkstat::domain::usage::AggregatedRow;
 use tkstat::{config, db, diagnostics, ingest, render};
 
 pub(super) fn run(
-    command: Command,
+    command: ResolvedCommand,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<ExitCode> {
-    let Command { cli, kind } = command;
+    let ResolvedCommand { cli, action } = command;
     let db_path = config::resolve_db_path(cli.db_path.as_deref());
-    match kind {
-        CommandKind::Doctor => doctor(&db_path, &cli, stdout),
-        CommandKind::Audit => audit(&db_path, cli.json, stdout),
-        CommandKind::Report(options) => run_report(&db_path, &cli, options, stdout, stderr),
-        CommandKind::Seed => {
+    match action {
+        CommandAction::Doctor => doctor(&db_path, &cli, stdout),
+        CommandAction::AuditPricing => audit(&db_path, cli.json, stdout),
+        CommandAction::Report(options) => run_report(&db_path, &cli, options, stdout, stderr),
+        CommandAction::SeedPricing => {
             let inserted = db::Database::open(&db_path)?.seed_pricing()?;
             writeln!(stdout, "seeded {inserted} pricing intervals")?;
             Ok(ExitCode::SUCCESS)
         }
-        CommandKind::Refresh => {
+        CommandAction::RefreshPricing => {
             refresh(&db::Database::open(&db_path)?, cli.provider, stdout, stderr)?;
             Ok(ExitCode::SUCCESS)
         }
-        CommandKind::Import(path) => {
+        CommandAction::ImportPricing(path) => {
             let changed = db::Database::open(&db_path)?.import_pricing_catalog(&path)?;
             writeln!(
                 stdout,
@@ -84,7 +86,7 @@ fn audit(db_path: &Path, json: bool, stdout: &mut dyn Write) -> Result<ExitCode>
 
 fn refresh(
     database: &db::Database,
-    provider: ProviderArg,
+    provider: ProviderSelection,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<()> {
@@ -112,11 +114,11 @@ fn run_report(
         mode,
         columns,
         format,
-        cost,
+        cost_policy,
     } = options;
     let mut timings = tkstat::timing::StageTimings::from_env();
     let sources = ingest::ProviderSources {
-        claude_data_dir: config::resolve_data_dir(cli.data_dir.as_deref())?,
+        claude_data_dir: config::resolve_claude_projects_dir(cli.data_dir.as_deref())?,
         codex_home: config::resolve_codex_home(),
     };
     timings.checkpoint("cli-and-config");
@@ -127,7 +129,7 @@ fn run_report(
     let ingest_report = ingest::sync_with_report(
         &database,
         &sources,
-        cli.provider.provider(),
+        cli.provider.single_provider(),
         cli.force_update,
     )?;
     let inserted = ingest_report.inserted_records();
@@ -157,19 +159,19 @@ fn run_report(
             let daily = db::query::query_daily_totals_with_cost_requirement(
                 database.conn(),
                 &filter,
-                cost == db::query::ReportCost::Required,
+                cost_policy == db::query::CostPolicy::Required,
             )?;
             let metric = cli.chart_metric;
             let chart_data: Vec<(String, f64)> = daily
                 .into_iter()
-                .map(|d| {
-                    let val = match metric {
-                        ChartMetric::Tokens => d.total_tokens as f64,
-                        ChartMetric::Cost => d.cost_usd,
-                        ChartMetric::Input => d.input_tokens as f64,
-                        ChartMetric::Output => d.output_tokens as f64,
+                .map(|day| {
+                    let value = match metric {
+                        ChartMetric::Tokens => day.total_tokens as f64,
+                        ChartMetric::Cost => day.cost_usd,
+                        ChartMetric::Input => day.input_tokens as f64,
+                        ChartMetric::Output => day.output_tokens as f64,
                     };
-                    (d.date, val)
+                    (day.date, value)
                 })
                 .collect();
             let metric_label = format!("{metric:?}").to_lowercase();
@@ -230,7 +232,7 @@ fn run_report(
                 group,
                 &filter,
                 cli.effective_limit(),
-                cost,
+                cost_policy,
             )?;
             let rows = if matches!(group, ReportGrouping::Period(_) | ReportGrouping::TopDays) {
                 with_provider_label(report.rows, provider_label)
@@ -247,7 +249,7 @@ fn run_report(
                             "tkstat warning: cost is unavailable for usage without pricing coverage; run tkstat --pricing-audit"
                         )?;
                     }
-                    render::table::render_table(
+                    render::table::render_table_with_total(
                         provider_label,
                         &group.title(),
                         &rows,
@@ -274,7 +276,7 @@ fn run_report(
 #[cfg(feature = "network-pricing")]
 fn refresh_provider_pricing(
     database: &db::Database,
-    selection: ProviderArg,
+    selection: ProviderSelection,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<()> {
@@ -338,7 +340,7 @@ fn refresh_provider_pricing(
 #[cfg(not(feature = "network-pricing"))]
 fn refresh_provider_pricing(
     _database: &db::Database,
-    _selection: ProviderArg,
+    _selection: ProviderSelection,
     _stdout: &mut dyn Write,
     _stderr: &mut dyn Write,
 ) -> Result<()> {
@@ -376,7 +378,7 @@ fn diagnostic_sources(cli: &Cli) -> ingest::ProviderSources {
         .data_dir
         .as_deref()
         .map(std::path::PathBuf::from)
-        .or_else(|| config::resolve_data_dir(None).ok().flatten());
+        .or_else(|| config::resolve_claude_projects_dir(None).ok().flatten());
     ingest::ProviderSources {
         claude_data_dir,
         codex_home: config::resolve_codex_home(),

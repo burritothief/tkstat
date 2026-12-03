@@ -5,8 +5,27 @@ use crate::render::columns::Column;
 const PERIOD_WIDTH: usize = 10;
 const COL_WIDTH: usize = 8;
 
-/// Render a vnstat-style ASCII table from aggregated rows.
+/// Render a table with an additive footer. This sums the session counts of the rows.
+/// For groups that can share sessions, use [`render_table_with_total`] with a query footer.
 pub fn render_table(
+    provider_label: &str,
+    period_name: &str,
+    rows: &[AggregatedRow],
+    columns: &[Column],
+    filter_desc: Option<&str>,
+) -> String {
+    render_table_with_total(
+        provider_label,
+        period_name,
+        rows,
+        &AggregatedRow::sum(rows),
+        columns,
+        filter_desc,
+    )
+}
+
+/// Render rows and the footer from the same [`TableReport`](crate::db::query::TableReport).
+pub fn render_table_with_total(
     provider_label: &str,
     period_name: &str,
     rows: &[AggregatedRow],
@@ -27,7 +46,6 @@ pub fn render_table(
 
     let mut out = render::header(provider_label, period_name, filter_desc);
 
-    // Header row
     out.push_str(&format!(" {:period_width$}", ""));
     for (i, (col, &w)) in columns.iter().zip(&col_widths).enumerate() {
         if i > 0 {
@@ -40,7 +58,6 @@ pub fn render_table(
     let sep = build_separator(period_width, &col_widths);
     out.push_str(&sep);
 
-    // Data rows — group by date prefix for sub-daily periods
     let mut last_date_group: Option<&str> = None;
 
     for row in rows {
@@ -171,22 +188,6 @@ fn split_period_label(label: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn render_table(
-        provider: &str,
-        title: &str,
-        rows: &[AggregatedRow],
-        columns: &[Column],
-        filter: Option<&str>,
-    ) -> String {
-        super::render_table(
-            provider,
-            title,
-            rows,
-            &AggregatedRow::sum(rows),
-            columns,
-            filter,
-        )
-    }
     use crate::render::columns::default_columns;
 
     fn sample_rows() -> Vec<AggregatedRow> {

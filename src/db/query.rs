@@ -1,3 +1,5 @@
+//! Report queries over cached usage. Date filters and group labels use the report time zone.
+
 use std::collections::HashMap;
 
 use anyhow::{Result, bail};
@@ -11,7 +13,8 @@ use crate::domain::provider::ProviderId;
 use crate::domain::timestamp::{format_utc_rfc3339, parse_canonical_utc_rfc3339};
 use crate::domain::usage::{AggregatedRow, ModelFamily};
 
-/// Filter parameters for queries.
+/// Restrictions applied before aggregation. Date bounds are inclusive in the report time zone.
+/// The Rust default excludes subagents. The CLI includes them unless the user requests otherwise.
 #[derive(Debug, Default, Clone)]
 pub struct QueryFilter {
     pub begin: Option<NaiveDate>,
@@ -25,14 +28,18 @@ pub struct QueryFilter {
     pub include_subagents: bool,
 }
 
+/// Determines which pricing checks a report requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReportCost {
+pub enum CostPolicy {
+    /// Read token and request counts without checking rates or joining the cost cache.
     Omit,
+    /// Require valid cached costs for all matching usage, including rows outside the display limit.
     Required,
+    /// Allow a missing rate in a text table. Integrity and stale-cache errors still stop the query.
     IfAvailable,
 }
 
-impl From<bool> for ReportCost {
+impl From<bool> for CostPolicy {
     fn from(required: bool) -> Self {
         if required { Self::Required } else { Self::Omit }
     }
@@ -73,20 +80,28 @@ pub struct TableReport {
     pub total: AggregatedRow,
 }
 
+/// Read the displayed groups and their footer in one SQLite snapshot.
+///
+/// A session can occur in several groups. The footer counts it once across the
+/// groups that survive the limit.
 pub fn query_table_report(
     conn: &Connection,
     group: ReportGrouping,
     filter: &QueryFilter,
     limit: u32,
-    cost: ReportCost,
+    cost_policy: CostPolicy,
 ) -> Result<TableReport> {
     let tx = conn.unchecked_transaction()?;
     let rows = match group {
-        ReportGrouping::Period(period) => period_rows(&tx, period, filter, limit, cost)?,
-        ReportGrouping::TopDays => top_rows(&tx, filter, limit, cost)?,
-        ReportGrouping::Model => query_grouped(&tx, GroupBy::Model, filter, limit, cost)?,
-        ReportGrouping::Provider => query_grouped(&tx, GroupBy::Provider, filter, limit, cost)?,
-        ReportGrouping::Project => query_grouped(&tx, GroupBy::Project, filter, limit, cost)?,
+        ReportGrouping::Period(period) => period_rows(&tx, period, filter, limit, cost_policy)?,
+        ReportGrouping::TopDays => top_rows(&tx, filter, limit, cost_policy)?,
+        ReportGrouping::Model => query_grouped(&tx, GroupBy::Model, filter, limit, cost_policy)?,
+        ReportGrouping::Provider => {
+            query_grouped(&tx, GroupBy::Provider, filter, limit, cost_policy)?
+        }
+        ReportGrouping::Project => {
+            query_grouped(&tx, GroupBy::Project, filter, limit, cost_policy)?
+        }
     };
     let mut total = AggregatedRow::sum(&rows);
     if !matches!(group, ReportGrouping::Provider)
@@ -149,9 +164,9 @@ fn period_rows(
     period: TimePeriod,
     filter: &QueryFilter,
     limit: u32,
-    cost: ReportCost,
+    cost_policy: CostPolicy,
 ) -> Result<Vec<AggregatedRow>> {
-    validate_report_cost(conn, filter, cost)?;
+    validate_report_cost(conn, filter, cost_policy)?;
     let group_expr = period_group_expr(period, filter.report_timezone);
     let (mut where_clause, mut params) = build_where_clause(filter);
     // Yearly reports contain only populated years. Other periods include empty buckets.
@@ -190,8 +205,8 @@ fn period_rows(
         where_clause.push_str(&format!(" AND timestamp >= ?{}", params.len()));
         Some(labels)
     };
-    let cost_join = cost_join_sql(cost != ReportCost::Omit);
-    let cost_expr = table_cost_sql(cost);
+    let cost_join = cost_join_sql(cost_policy != CostPolicy::Omit);
+    let cost_expr = table_cost_sql(cost_policy);
 
     let sql = format!(
         "SELECT
@@ -263,12 +278,12 @@ fn top_rows(
     conn: &Connection,
     filter: &QueryFilter,
     limit: u32,
-    cost: ReportCost,
+    cost_policy: CostPolicy,
 ) -> Result<Vec<AggregatedRow>> {
-    validate_report_cost(conn, filter, cost)?;
+    validate_report_cost(conn, filter, cost_policy)?;
     let (where_clause, params) = build_where_clause(filter);
-    let cost_join = cost_join_sql(cost != ReportCost::Omit);
-    let cost_expr = table_cost_sql(cost);
+    let cost_join = cost_join_sql(cost_policy != CostPolicy::Omit);
+    let cost_expr = table_cost_sql(cost_policy);
     let daily_expr = report_day_expr(filter.report_timezone);
 
     let sql = format!(
@@ -411,12 +426,12 @@ fn query_grouped(
     group: GroupBy,
     filter: &QueryFilter,
     limit: u32,
-    cost: ReportCost,
+    cost_policy: CostPolicy,
 ) -> Result<Vec<AggregatedRow>> {
-    validate_report_cost(conn, filter, cost)?;
+    validate_report_cost(conn, filter, cost_policy)?;
     let (where_clause, params) = build_where_clause(filter);
-    let cost_join = cost_join_sql(cost != ReportCost::Omit);
-    let cost_expr = table_cost_sql(cost);
+    let cost_join = cost_join_sql(cost_policy != CostPolicy::Omit);
+    let cost_expr = table_cost_sql(cost_policy);
     let group = group.sql();
     let period = group.period;
     let provider = group.provider;
@@ -845,7 +860,6 @@ pub fn query_daily_totals_with_cost_requirement(
     Ok(rows)
 }
 
-/// Shared row mapper for all aggregation queries.
 fn row_to_aggregated(row: &rusqlite::Row<'_>) -> rusqlite::Result<AggregatedRow> {
     let safe_u64 = |v: i64| -> u64 { v.max(0) as u64 };
     Ok(AggregatedRow {
@@ -883,16 +897,20 @@ fn cost_aggregate_sql(cost_required: bool) -> String {
     "COALESCE(SUM(component_cost.cost_usd), 0.0)".into()
 }
 
-fn table_cost_sql(cost: ReportCost) -> String {
-    if cost == ReportCost::IfAvailable {
+fn table_cost_sql(cost_policy: CostPolicy) -> String {
+    if cost_policy == CostPolicy::IfAvailable {
         return "CASE WHEN MIN(component_cost.status = 'priced') THEN SUM(component_cost.cost_usd) END".into();
     }
-    cost_aggregate_sql(cost == ReportCost::Required)
+    cost_aggregate_sql(cost_policy == CostPolicy::Required)
 }
 
-fn validate_report_cost(conn: &Connection, filter: &QueryFilter, cost: ReportCost) -> Result<()> {
-    if cost != ReportCost::Omit {
-        validate_cost_cache(conn, filter, cost == ReportCost::IfAvailable)?;
+fn validate_report_cost(
+    conn: &Connection,
+    filter: &QueryFilter,
+    cost_policy: CostPolicy,
+) -> Result<()> {
+    if cost_policy != CostPolicy::Omit {
+        validate_cost_cache(conn, filter, cost_policy == CostPolicy::IfAvailable)?;
     }
     Ok(())
 }
@@ -1262,8 +1280,7 @@ fn period_label_for_utc(
         .query_row([format_utc_rfc3339(timestamp)], |row| row.get(0))?)
 }
 
-/// Generate gap-filling labels for sub-daily and daily periods.
-/// Parses first/last with `parse_fmt`, steps by `delta`, formats output with `out_fmt`.
+/// Walk back from the latest bucket so a short report does bounded work over sparse history.
 fn generate_time_labels(
     first: &str,
     last: &str,

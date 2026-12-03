@@ -1,3 +1,5 @@
+//! SQLite storage for usage, file checkpoints, pricing intervals, and derived request costs.
+
 pub mod cost;
 pub mod ingest;
 pub mod local_time;
@@ -27,12 +29,18 @@ pub struct FileState {
     pub parser_context: Option<String>,
 }
 
-/// Wrapper around a SQLite connection with domain-specific methods.
+/// Local SQLite database for ingestion, pricing maintenance, and reports.
 pub struct Database {
     conn: Connection,
 }
 
 impl Database {
+    /// Open or create an on-disk database. A new database receives the bundled prices.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database cannot be opened or migrated, or if its schema is newer
+    /// than this binary supports.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -44,6 +52,7 @@ impl Database {
         Ok(db)
     }
 
+    /// Create an in-memory database with an empty pricing catalog. Call [`Self::seed_pricing`] to populate it.
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         let db = Self { conn };

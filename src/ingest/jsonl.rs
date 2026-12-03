@@ -16,7 +16,9 @@ pub(crate) fn safe_prefix_len<T: DeserializeOwned>(bytes: &[u8]) -> usize {
     }
 }
 
-pub(crate) fn first_present(values: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+pub(crate) fn first_nonempty_string(
+    values: impl IntoIterator<Item = Option<String>>,
+) -> Option<String> {
     values
         .into_iter()
         .flatten()
