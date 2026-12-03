@@ -2,62 +2,32 @@
 
 ## Project
 
-`tkstat` is a Rust CLI that monitors Claude Code token usage in the visual style of vnstat. It parses Claude Code's JSONL session logs, stores them in a local SQLite database for fast queries, and renders tables/charts to the terminal.
+`tkstat` reports Claude Code and Codex usage from local JSONL session logs. It stores request records in SQLite and renders terminal tables, charts, and structured reports.
 
-## Build & Test
+## Build and test
 
+Run these checks before each commit.
+
+```sh
+cargo build --release --locked
+cargo test --locked
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo fmt --all -- --check
 ```
-cargo build --release
-cargo test
-cargo clippy -- -D warnings
-```
 
-The release binary lands at `target/release/tkstat`. Tests run in-memory (no disk, no network, no filesystem). Every PR must pass all three commands above with zero warnings.
+The release binary is `target/release/tkstat`. Use in-memory SQLite for database tests. Use synthetic logs in isolated temporary directories for filesystem and CLI tests.
 
 ## Architecture
 
-```
-src/
-  lib.rs           - Public module declarations (this is a library + binary)
-  main.rs          - Binary entry point only: parse CLI, call lib
-  cli.rs           - clap derive structs, OutputMode enum, ChartMetric enum
-  config.rs        - Data dir / DB path resolution
-  domain/          - Core domain types, no IO
-    usage.rs       - TokenRecord, AggregatedRow, ModelFamily, formatting
-    pricing.rs     - Static per-model pricing lookup
-    period.rs      - TimePeriod enum, SQL bucketing expressions
-  db/              - SQLite layer
-    schema.rs      - CREATE TABLE, migrations, version tracking
-    ingest.rs      - Batch INSERT OR IGNORE
-    query.rs       - Aggregation queries, gap-filling, WHERE builder
-  ingest/          - JSONL file discovery and parsing
-    walker.rs      - Filesystem traversal, SourceFile metadata
-    parser.rs      - JSONL serde types, memchr pre-filter, dedup
-  render/          - All output renderers
-    table.rs       - vnstat-style ASCII table with configurable columns
-    columns.rs     - Column enum with FromStr, parsing, default set
-    heatmap.rs     - GitHub-style contribution calendar (Vega blues palette)
-    chart.rs       - Line/bar chart via textplots
-    summary.rs     - Short summary mode
-    json.rs        - JSON output (uses Serialize derive on AggregatedRow)
-    oneline.rs     - Single-line semicolon-delimited output
-```
+- `main.rs` parses a command. `cli.rs` resolves flags, columns, report format, and table pricing requirements before database access. `app.rs` executes the command and routes its output.
+- `ingest/` discovers sources and adapts provider-specific JSONL records. Claude keeps the observation with the largest output count for each request across syncs. Codex keeps session and turn context with the safe byte offset. A pre-v16 cursor replays the prefix once on the next append.
+- `domain/` defines usage records, periods, normalized billing components, and provider identity.
+- `db/` owns migrations, transactions, pricing, and aggregation. A sync commits usage, billing components, costs, and offsets together. A forced rebuild replaces the selected providers inside that transaction. Unavailable cached sources and scan failures roll the rebuild back.
+- `db/query.rs` selects the displayed periods and calculates table totals. Count distinct sessions across the displayed groups when reporting sessions. Preserve local calendar boundaries and daylight-saving transitions.
+- `render/` formats reports. JSON and CSV use numeric costs when requested. Tables with default columns can display `N/A` when a rate is missing.
+- `diagnostics.rs` gathers read-only inventory for `--doctor`. `budget.rs` evaluates thresholds against priced periods.
 
-## Key Design Decisions
-
-- **lib.rs + main.rs split**: The library is reusable. main.rs is just CLI wiring. All logic lives in lib.rs modules.
-- **Incremental ingestion**: The `file_state` table tracks byte offsets per JSONL file. Only new bytes are parsed on subsequent runs. Warm starts are ~30-40ms.
-- **Dedup by request_id**: Claude Code writes multiple JSONL entries per API request (streaming). We keep the one with the highest `output_tokens` per `request_id`. The DB uses `INSERT OR IGNORE` on `request_id` as PRIMARY KEY.
-- **memchr pre-filter**: Before deserializing each JSONL line, we check for `"type":"assistant"` with a raw byte scan. This skips ~60% of lines without touching serde.
-- **Gap-filling**: After SQL aggregation, missing time slots are filled with zero-rows so tables show continuous time series. The SQL fetches all matching rows (no LIMIT), gap-fills, then truncates to the requested limit from the end.
-- **Materialized cost**: normalized billing components and effective-dated intervals are authoritative. A generation-tagged one-row-per-request cost cache is updated for new usage and repriced per provider by `--pricing-refresh`.
-- **OutputMode enum**: CLI flags resolve to a single `OutputMode` variant, which is matched in main.rs. No implicit flag priority or silent conflicts.
-- **ChartMetric enum**: Uses `clap::ValueEnum` so invalid values are rejected at parse time with proper help text.
-- **Log-scale heatmap**: Heatmap colors use logarithmic normalization so low-usage days are still visually distinct from zero-usage days.
-
-## Data Source
-
-Claude Code logs live at `~/.claude/projects/*/UUID.jsonl`. Only `"type":"assistant"` entries with a `usage` object and non-empty `requestId` are relevant. The `<synthetic>` model is skipped.
+New on-disk databases include the bundled catalog. Effective-dated pricing intervals and normalized components determine the cost. A provider generation identifies the materialized request costs that belong to that catalog. See [the pricing design](docs/pricing-architecture.md).
 
 ## Code Standards
 
@@ -86,31 +56,18 @@ Claude Code logs live at `~/.claude/projects/*/UUID.jsonl`. Only `"type":"assist
 ### Performance
 
 - No async. This is a sync CLI targeting <50ms response time.
-- Minimize allocations in hot paths. The JSONL parser processes thousands of lines — use `&[u8]` splitting and `memchr` pre-filtering.
+- Minimize allocations in hot paths. Process complete JSONL records and keep the trailing partial record for the next sync.
 - Let SQLite do aggregation (`GROUP BY`, `SUM`). Don't fetch all rows into Rust and aggregate in-memory.
 - Pre-compute derived values at ingest/refresh time so report queries can aggregate materialized rows directly.
 
 ### Dependencies
 
-Don't add dependencies without a strong reason. The binary is ~3MB stripped. Current deps and why:
-
-- `clap` (derive) — CLI parsing, the standard
-- `serde` + `serde_json` — JSONL deserialization
-- `rusqlite` (bundled) — embedded SQLite, sync, zero async overhead
-- `chrono` — date/time parsing and local timezone conversion
-- `owo-colors` — zero-alloc terminal colors, respects NO_COLOR
-- `textplots` — terminal charts with braille rendering
-- `walkdir` — directory traversal
-- `memchr` — fast byte scanning for JSONL pre-filter
-- `anyhow` — error handling
-- `dirs` — XDG-compliant path resolution
-
-Do NOT add: `tokio`, `async-std`, `reqwest`, `config-rs`, `comfy-table`. If you need HTTP for pricing updates, add it behind a feature flag.
+Keep dependencies small. Use the existing synchronous stack. SQLite is bundled with the binary. The default `network-pricing` feature enables HTTP for explicit pricing refreshes. Reports and bundled catalog operations must work offline. See `Cargo.toml` for the dependency list.
 
 ## Testing
 
 - Every module has inline `#[cfg(test)]` tests. If you add a function, add tests for it.
-- Tests must not touch the real filesystem, network, or user's Claude data. Use `Database::open_in_memory()` for DB tests. Use synthetic JSONL byte strings for parser tests.
+- Keep tests isolated from the network and user data. Use `Database::open_in_memory()` for DB tests. Use synthetic JSONL byte strings for parser tests.
 - Tests must not contain personal information, real usernames, or real local paths. Use generic names like `/home/alice/.claude/projects/...`.
 - Test edge cases: empty data, single row, malformed JSON lines, zero values, missing fields.
 - Run `cargo test` before every commit. Zero failures, zero warnings.
@@ -118,7 +75,7 @@ Do NOT add: `tokio`, `async-std`, `reqwest`, `config-rs`, `comfy-table`. If you 
 
 ## SQLite Schema
 
-Schema version is tracked in a `schema_version` table. When the version changes, tables are dropped and recreated (pre-1.0, no migration path). Bump the version constant in `schema.rs` if you change the schema.
+Schema version is tracked in a `schema_version` table. Add a migration for each supported upgrade path. Preserve user pricing and cached usage when the schema permits it. Refuse to write a newer schema. Bump the version constant in `schema.rs` if you change the schema.
 
 The `total_tokens` column is `GENERATED ALWAYS AS (...) STORED` — never write to it directly.
 

@@ -6,7 +6,6 @@ rust-version = "1.88"
 description = "vnstat-style monitor for Claude Code and Codex token usage"
 license = "MIT"
 repository = "https://github.com/burritothief/tkstat"
-homepage = "https://github.com/burritothief/tkstat"
 readme = "README.md"
 keywords = ["tokens", "cli", "claude", "codex", "usage"]
 categories = ["command-line-utilities", "development-tools"]

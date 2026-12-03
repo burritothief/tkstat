@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use walkdir::WalkDir;
 
 /// Metadata about a JSONL session log file.
@@ -18,16 +18,14 @@ pub struct SourceFile {
 pub fn discover_jsonl_files(data_dir: &Path) -> Result<Vec<SourceFile>> {
     let mut files = Vec::new();
 
-    for entry in WalkDir::new(data_dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in WalkDir::new(data_dir).follow_links(false) {
+        let entry = entry?;
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "jsonl")
-            && let Some(file) = parse_file_metadata(path)
-        {
-            files.push(file);
+        if path.extension().is_some_and(|e| e == "jsonl") {
+            files.push(
+                parse_file_metadata(path)
+                    .with_context(|| format!("reading metadata for {}", path.display()))?,
+            );
         }
     }
 
@@ -39,20 +37,18 @@ pub fn discover_jsonl_files(data_dir: &Path) -> Result<Vec<SourceFile>> {
 /// Expected patterns:
 ///   ~/.claude/projects/{project-dir}/{uuid}.jsonl
 ///   ~/.claude/projects/{project-dir}/{uuid}/subagents/{agent-id}.jsonl
-fn parse_file_metadata(path: &Path) -> Option<SourceFile> {
-    let meta = std::fs::metadata(path).ok()?;
+fn parse_file_metadata(path: &Path) -> Result<SourceFile> {
+    let meta = std::fs::metadata(path)?;
     let size_bytes = meta.len();
     let mtime_secs = meta
-        .modified()
-        .ok()?
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()?
+        .modified()?
+        .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs() as i64;
 
     let is_subagent = path.components().any(|c| c.as_os_str() == "subagents");
     let project_name = extract_project_name(path);
 
-    Some(SourceFile {
+    Ok(SourceFile {
         path: path.to_path_buf(),
         project_name,
         is_subagent,

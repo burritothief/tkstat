@@ -79,6 +79,7 @@ pub fn parse_jsonl_file(path: &Path, offset: u64, file_info: &SourceFile) -> Res
 
     let parsed = parse_jsonl_bytes_incremental(&buf, file_info);
     Ok(ParsedFile {
+        parser_context: None,
         safe_byte_offset: offset + parsed.safe_byte_offset,
         records: parsed.records,
         parse_errors: parsed.parse_errors,
@@ -96,6 +97,7 @@ pub fn parse_jsonl_bytes_incremental(bytes: &[u8], file_info: &SourceFile) -> Pa
     let parsed = parse_jsonl_lines_with_errors(bytes[..safe_len].split(|&b| b == b'\n'), file_info);
     ParsedFile {
         records: parsed.records,
+        parser_context: None,
         safe_byte_offset: safe_len as u64,
         parse_errors: parsed.parse_errors,
     }

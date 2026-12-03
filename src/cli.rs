@@ -59,6 +59,36 @@ pub enum OutputMode {
     Oneline,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    Text,
+    Json,
+    Csv,
+}
+
+#[derive(Debug)]
+pub enum CommandKind {
+    Doctor,
+    Audit,
+    Seed,
+    Refresh,
+    Import(std::path::PathBuf),
+    Report(ReportOptions),
+}
+
+pub struct Command {
+    pub cli: Cli,
+    pub kind: CommandKind,
+}
+
+#[derive(Debug)]
+pub struct ReportOptions {
+    pub mode: OutputMode,
+    pub columns: Vec<crate::render::columns::Column>,
+    pub format: OutputFormat,
+    pub cost: crate::db::query::ReportCost,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "tkstat",
@@ -297,7 +327,7 @@ pub struct Cli {
 
     // -- Database --
     /// Force full re-ingestion
-    #[arg(long = "force-update")]
+    #[arg(long = "force-update", conflicts_with = "maintenance")]
     pub force_update: bool,
 
     /// Path to the SQLite database
@@ -362,6 +392,64 @@ fn parse_positive_f64(value: &str) -> Result<f64, String> {
 }
 
 impl Cli {
+    pub fn into_command(mut self) -> Result<Command, String> {
+        use crate::db::query::ReportCost;
+        use crate::render::columns::{self, Column};
+        self.validate()?;
+        let columns = self
+            .columns
+            .as_deref()
+            .map(columns::parse_columns)
+            .transpose()?
+            .unwrap_or_else(columns::default_columns);
+        let format = if self.json {
+            OutputFormat::Json
+        } else if self.csv {
+            OutputFormat::Csv
+        } else {
+            OutputFormat::Text
+        };
+        let mode = self.output_mode();
+        let cost =
+            if self.json || self.daily_budget_usd.is_some() || self.monthly_budget_usd.is_some() {
+                ReportCost::Required
+            } else {
+                match mode {
+                    OutputMode::Chart | OutputMode::Heatmap => {
+                        matches!(self.chart_metric, ChartMetric::Cost).into()
+                    }
+                    OutputMode::CostExplain
+                    | OutputMode::Budget
+                    | OutputMode::Oneline
+                    | OutputMode::Summary => ReportCost::Required,
+                    _ if !columns.contains(&Column::Cost) => ReportCost::Omit,
+                    _ if self.columns.is_none() && format == OutputFormat::Text => {
+                        ReportCost::IfAvailable
+                    }
+                    _ => ReportCost::Required,
+                }
+            };
+        let kind = if self.doctor {
+            CommandKind::Doctor
+        } else if self.pricing_audit {
+            CommandKind::Audit
+        } else if self.pricing_seed {
+            CommandKind::Seed
+        } else if self.pricing_refresh {
+            CommandKind::Refresh
+        } else if let Some(path) = self.pricing_import.take() {
+            CommandKind::Import(path.into())
+        } else {
+            CommandKind::Report(ReportOptions {
+                mode,
+                columns,
+                format,
+                cost,
+            })
+        };
+        Ok(Command { cli: self, kind })
+    }
+
     /// Validate relationships that clap cannot express declaratively.
     pub fn validate(&self) -> Result<(), String> {
         if let (Some(begin), Some(end)) = (self.begin, self.end)

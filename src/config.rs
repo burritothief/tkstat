@@ -14,10 +14,7 @@ pub fn resolve_data_dir(cli_override: Option<&str>) -> Result<Option<PathBuf>> {
     }
 
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        let p = PathBuf::from(dir).join("projects");
-        if p.is_dir() {
-            return Ok(Some(p));
-        }
+        return Ok(Some(PathBuf::from(dir).join("projects")));
     }
 
     if let Some(config) = dirs::config_dir() {
@@ -41,10 +38,7 @@ pub fn resolve_data_dir(cli_override: Option<&str>) -> Result<Option<PathBuf>> {
 /// Priority: CODEX_HOME env > ~/.codex
 pub fn resolve_codex_home() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CODEX_HOME") {
-        let p = PathBuf::from(dir);
-        if p.is_dir() {
-            return Some(p);
-        }
+        return Some(PathBuf::from(dir));
     }
 
     dirs::home_dir()

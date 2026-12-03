@@ -96,7 +96,9 @@ pub fn render_doctor(inventory: &DiagnosticsInventory) -> String {
         for issue in blocking {
             out.push_str(&format!("  - {issue}\n"));
         }
-        out.push_str("  Run `tkstat --force-update` after opening tkstat normally, or rebuild the database if the schema cannot be migrated.\n");
+        if inventory.schema.status == SchemaStatus::Old {
+            out.push_str("  Run `tkstat --force-update` after opening tkstat normally, or rebuild the database if the schema cannot be migrated.\n");
+        }
     }
 
     let warnings = inventory.warnings();
@@ -112,7 +114,12 @@ pub fn render_doctor(inventory: &DiagnosticsInventory) -> String {
 
 fn schema_label(status: &SchemaStatus, version: Option<i64>, expected: i64) -> String {
     match status {
+        SchemaStatus::Unreadable(_) => "unreadable".into(),
         SchemaStatus::Current => format!("current v{}", version.unwrap_or(expected)),
+        SchemaStatus::Newer => format!(
+            "newer v{} (supported v{expected})",
+            version.unwrap_or(expected)
+        ),
         SchemaStatus::Old => format!(
             "old v{} (expected v{expected})",
             version.unwrap_or_default()
@@ -123,6 +130,7 @@ fn schema_label(status: &SchemaStatus, version: Option<i64>, expected: i64) -> S
 
 fn source_label(status: &SourceStatus) -> &'static str {
     match status {
+        SourceStatus::Unreadable(_) => "unreadable",
         SourceStatus::NotConfigured => "not configured",
         SourceStatus::Missing => "missing",
         SourceStatus::Available => "available",

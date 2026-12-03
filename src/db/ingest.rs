@@ -14,6 +14,15 @@ pub fn batch_insert(conn: &Connection, records: &[TokenRecord]) -> Result<usize>
     }
 
     let tx = conn.unchecked_transaction()?;
+    let count = insert_in_transaction(&tx, records)?;
+    tx.commit()?;
+    Ok(count)
+}
+
+pub(crate) fn insert_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    records: &[TokenRecord],
+) -> Result<usize> {
     let mut inserted = 0;
     let mut inserted_id_range: Option<(i64, i64)> = None;
     let integrity_was_dirty: bool = tx.query_row(
@@ -24,12 +33,12 @@ pub fn batch_insert(conn: &Connection, records: &[TokenRecord]) -> Result<usize>
 
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO token_usage
+            "INSERT INTO token_usage
                 (provider, request_id, session_id, uuid, timestamp, model_family, model_id,
                  input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
                  cached_input_tokens, reasoning_output_tokens,
                  cost_usd, project, source_file, is_subagent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) ON CONFLICT(provider, request_id) DO NOTHING",
         )?;
         let mut component_stmt = tx.prepare_cached(
             "INSERT INTO usage_billing_components
@@ -40,6 +49,22 @@ pub fn batch_insert(conn: &Connection, records: &[TokenRecord]) -> Result<usize>
 
         for r in records {
             validate_record(r)?;
+            // A streaming Claude request can finish after the previous sync.
+            // Reinsert the winning observation so components and cost share its new usage id.
+            let replaced = if r.provider == crate::domain::provider::ProviderId::ClaudeCode {
+                let changed = tx.prepare_cached(
+                    "DELETE FROM token_usage WHERE provider=?1 AND request_id=?2 AND output_tokens < ?3",
+                )?.execute(rusqlite::params![r.provider.as_str(), r.request_id, u64_to_sql_i64("output_tokens", r.output_tokens)?])?;
+                if changed > 0 {
+                    tx.execute(
+                        "DELETE FROM usage_billing_components WHERE provider=?1 AND request_id=?2",
+                        rusqlite::params![r.provider.as_str(), r.request_id],
+                    )?;
+                }
+                changed > 0
+            } else {
+                false
+            };
             let changed = stmt.execute(rusqlite::params![
                 r.provider.as_str(),
                 r.request_id,
@@ -68,12 +93,12 @@ pub fn batch_insert(conn: &Connection, records: &[TokenRecord]) -> Result<usize>
                 Some((first, _)) => (first, usage_id),
                 None => (usage_id, usage_id),
             });
-            inserted += changed;
+            inserted += usize::from(!replaced);
         }
     }
 
     if let Some((first, last)) = inserted_id_range {
-        crate::db::cost::reprice_usage_range(&tx, first, last)?;
+        crate::db::cost::reprice_usage_range(tx, first, last)?;
     }
 
     if !integrity_was_dirty {
@@ -83,7 +108,6 @@ pub fn batch_insert(conn: &Connection, records: &[TokenRecord]) -> Result<usize>
         )?;
     }
 
-    tx.commit()?;
     Ok(inserted)
 }
 

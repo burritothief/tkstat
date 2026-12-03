@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, Timelike, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -25,6 +25,105 @@ pub struct QueryFilter {
     pub include_subagents: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportCost {
+    Omit,
+    Required,
+    IfAvailable,
+}
+
+impl From<bool> for ReportCost {
+    fn from(required: bool) -> Self {
+        if required { Self::Required } else { Self::Omit }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ReportGrouping {
+    Period(TimePeriod),
+    TopDays,
+    Model,
+    Provider,
+    Project,
+}
+
+impl ReportGrouping {
+    pub fn title(self) -> String {
+        match self {
+            Self::Period(period) => period.to_string(),
+            Self::TopDays => "top days".into(),
+            Self::Model => "by model".into(),
+            Self::Provider => "by provider".into(),
+            Self::Project => "by project".into(),
+        }
+    }
+    fn label_sql(self, timezone: ReportTimeZone) -> String {
+        match self {
+            Self::Period(period) => period_group_expr(period, timezone),
+            Self::TopDays => report_day_expr(timezone),
+            Self::Model => GroupBy::Model.sql().period.into(),
+            Self::Project => GroupBy::Project.sql().period.into(),
+            Self::Provider => GroupBy::Provider.sql().period.into(),
+        }
+    }
+}
+
+pub struct TableReport {
+    pub rows: Vec<AggregatedRow>,
+    pub total: AggregatedRow,
+}
+
+pub fn query_table_report(
+    conn: &Connection,
+    group: ReportGrouping,
+    filter: &QueryFilter,
+    limit: u32,
+    cost: ReportCost,
+) -> Result<TableReport> {
+    let tx = conn.unchecked_transaction()?;
+    let rows = match group {
+        ReportGrouping::Period(period) => period_rows(&tx, period, filter, limit, cost)?,
+        ReportGrouping::TopDays => top_rows(&tx, filter, limit, cost)?,
+        ReportGrouping::Model => query_grouped(&tx, GroupBy::Model, filter, limit, cost)?,
+        ReportGrouping::Provider => query_grouped(&tx, GroupBy::Provider, filter, limit, cost)?,
+        ReportGrouping::Project => query_grouped(&tx, GroupBy::Project, filter, limit, cost)?,
+    };
+    let mut total = AggregatedRow::sum(&rows);
+    if !matches!(group, ReportGrouping::Provider)
+        && rows.iter().filter(|r| r.request_count > 0).nth(1).is_some()
+    {
+        let (mut where_clause, mut params) = build_where_clause(filter);
+        let labels: Vec<_> = rows
+            .iter()
+            .filter(|row| row.request_count > 0)
+            .map(|row| &row.period)
+            .collect();
+        if let ReportGrouping::Period(period) = group
+            && let Some(earliest) = labels.iter().min()
+        {
+            params.push(Box::new(window_lower_bound(
+                period,
+                filter.report_timezone,
+                earliest,
+            )?));
+            where_clause.push_str(&format!(" AND timestamp >= ?{}", params.len()));
+        }
+        params.push(Box::new(serde_json::to_string(&labels)?));
+        let sql = format!(
+            "SELECT COUNT(DISTINCT provider || ':' || session_id) FROM token_usage
+            WHERE 1=1 {where_clause} AND {} IN (SELECT value FROM json_each(?{}))",
+            group.label_sql(filter.report_timezone),
+            params.len()
+        );
+        total.session_count =
+            tx.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
+                nonnegative_u64(r, 0)
+            })?;
+    }
+    tx.commit()?;
+    Ok(TableReport { rows, total })
+}
+
 /// Query aggregated usage by time period.
 pub fn query_by_period(
     conn: &Connection,
@@ -42,11 +141,57 @@ pub fn query_by_period_with_cost_requirement(
     limit: u32,
     cost_required: bool,
 ) -> Result<Vec<AggregatedRow>> {
-    validate_pricing_if_required(conn, filter, cost_required)?;
+    period_rows(conn, period, filter, limit, cost_required.into())
+}
+
+fn period_rows(
+    conn: &Connection,
+    period: TimePeriod,
+    filter: &QueryFilter,
+    limit: u32,
+    cost: ReportCost,
+) -> Result<Vec<AggregatedRow>> {
+    validate_report_cost(conn, filter, cost)?;
     let group_expr = period_group_expr(period, filter.report_timezone);
-    let (where_clause, params) = build_where_clause(filter);
-    let cost_join = cost_join_sql(cost_required);
-    let cost_expr = cost_aggregate_sql(cost_required);
+    let (mut where_clause, mut params) = build_where_clause(filter);
+    // Yearly reports contain only populated years. Other periods include empty buckets.
+    let labels = if period == TimePeriod::Yearly {
+        None
+    } else {
+        let bounds_sql = format!(
+            "SELECT
+            (SELECT MIN(timestamp) FROM token_usage WHERE 1=1 {where_clause}),
+            (SELECT MAX(timestamp) FROM token_usage WHERE 1=1 {where_clause})"
+        );
+        let (first, last): (Option<String>, Option<String>) = conn.query_row(
+            &bounds_sql,
+            rusqlite::params_from_iter(params.iter()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (Some(first), Some(last)) = (first, last) else {
+            return Ok(Vec::new());
+        };
+        let labels = period_labels(
+            conn,
+            period,
+            filter.report_timezone,
+            &first,
+            &last,
+            limit as usize,
+        )?;
+        let Some(earliest) = labels.iter().min() else {
+            return Ok(Vec::new());
+        };
+        params.push(Box::new(window_lower_bound(
+            period,
+            filter.report_timezone,
+            earliest,
+        )?));
+        where_clause.push_str(&format!(" AND timestamp >= ?{}", params.len()));
+        Some(labels)
+    };
+    let cost_join = cost_join_sql(cost != ReportCost::Omit);
+    let cost_expr = table_cost_sql(cost);
 
     let sql = format!(
         "SELECT
@@ -60,30 +205,39 @@ pub fn query_by_period_with_cost_requirement(
             SUM(total_tokens),
             {cost_expr},
             COUNT(*),
-            COUNT(DISTINCT token_usage.provider || ':' || token_usage.session_id),
-            MIN(timestamp),
-            MAX(timestamp)
+            COUNT(DISTINCT token_usage.provider || ':' || token_usage.session_id)
          FROM token_usage
          {cost_join}
          WHERE 1=1 {where_clause}
          GROUP BY {group_expr}
-         ORDER BY {group_expr} ASC",
+         ORDER BY {group_expr} DESC",
     );
 
     let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
 
     let mut stmt = conn.prepare(&sql)?;
-    let result: Vec<PeriodAggregate> = stmt
-        .query_map(param_refs.as_slice(), row_to_period_aggregate)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let filled = fill_gaps(conn, period, filter.report_timezone, result)?;
-
-    let limit = limit as usize;
-    if filled.len() > limit {
-        Ok(filled[filled.len() - limit..].to_vec())
+    let rows = stmt.query_map(param_refs.as_slice(), row_to_aggregated)?;
+    if let Some(labels) = labels {
+        let mut by_label = HashMap::new();
+        for row in rows {
+            let row = row?;
+            by_label.insert(row.period.clone(), row);
+        }
+        Ok(labels
+            .into_iter()
+            .map(|period| {
+                by_label.remove(&period).unwrap_or(AggregatedRow {
+                    period,
+                    ..Default::default()
+                })
+            })
+            .collect())
     } else {
-        Ok(filled)
+        let mut rows = rows
+            .take(limit as usize)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
     }
 }
 
@@ -102,10 +256,19 @@ pub fn query_top_with_cost_requirement(
     limit: u32,
     cost_required: bool,
 ) -> Result<Vec<AggregatedRow>> {
-    validate_pricing_if_required(conn, filter, cost_required)?;
+    top_rows(conn, filter, limit, cost_required.into())
+}
+
+fn top_rows(
+    conn: &Connection,
+    filter: &QueryFilter,
+    limit: u32,
+    cost: ReportCost,
+) -> Result<Vec<AggregatedRow>> {
+    validate_report_cost(conn, filter, cost)?;
     let (where_clause, params) = build_where_clause(filter);
-    let cost_join = cost_join_sql(cost_required);
-    let cost_expr = cost_aggregate_sql(cost_required);
+    let cost_join = cost_join_sql(cost != ReportCost::Omit);
+    let cost_expr = table_cost_sql(cost);
     let daily_expr = report_day_expr(filter.report_timezone);
 
     let sql = format!(
@@ -148,7 +311,7 @@ pub fn query_by_model(
     filter: &QueryFilter,
     limit: u32,
 ) -> Result<Vec<AggregatedRow>> {
-    query_grouped(conn, GroupBy::Model, filter, limit, true)
+    query_grouped(conn, GroupBy::Model, filter, limit, true.into())
 }
 
 pub fn query_by_model_with_cost_requirement(
@@ -157,7 +320,7 @@ pub fn query_by_model_with_cost_requirement(
     limit: u32,
     cost_required: bool,
 ) -> Result<Vec<AggregatedRow>> {
-    query_grouped(conn, GroupBy::Model, filter, limit, cost_required)
+    query_grouped(conn, GroupBy::Model, filter, limit, cost_required.into())
 }
 
 /// Query aggregated usage grouped by provider.
@@ -166,7 +329,7 @@ pub fn query_by_provider(
     filter: &QueryFilter,
     limit: u32,
 ) -> Result<Vec<AggregatedRow>> {
-    query_grouped(conn, GroupBy::Provider, filter, limit, true)
+    query_grouped(conn, GroupBy::Provider, filter, limit, true.into())
 }
 
 pub fn query_by_provider_with_cost_requirement(
@@ -175,7 +338,7 @@ pub fn query_by_provider_with_cost_requirement(
     limit: u32,
     cost_required: bool,
 ) -> Result<Vec<AggregatedRow>> {
-    query_grouped(conn, GroupBy::Provider, filter, limit, cost_required)
+    query_grouped(conn, GroupBy::Provider, filter, limit, cost_required.into())
 }
 
 /// Query aggregated usage grouped by normalized project name.
@@ -184,7 +347,7 @@ pub fn query_by_project(
     filter: &QueryFilter,
     limit: u32,
 ) -> Result<Vec<AggregatedRow>> {
-    query_grouped(conn, GroupBy::Project, filter, limit, true)
+    query_grouped(conn, GroupBy::Project, filter, limit, true.into())
 }
 
 pub fn query_by_project_with_cost_requirement(
@@ -193,7 +356,7 @@ pub fn query_by_project_with_cost_requirement(
     limit: u32,
     cost_required: bool,
 ) -> Result<Vec<AggregatedRow>> {
-    query_grouped(conn, GroupBy::Project, filter, limit, cost_required)
+    query_grouped(conn, GroupBy::Project, filter, limit, cost_required.into())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -248,12 +411,12 @@ fn query_grouped(
     group: GroupBy,
     filter: &QueryFilter,
     limit: u32,
-    cost_required: bool,
+    cost: ReportCost,
 ) -> Result<Vec<AggregatedRow>> {
-    validate_pricing_if_required(conn, filter, cost_required)?;
+    validate_report_cost(conn, filter, cost)?;
     let (where_clause, params) = build_where_clause(filter);
-    let cost_join = cost_join_sql(cost_required);
-    let cost_expr = cost_aggregate_sql(cost_required);
+    let cost_join = cost_join_sql(cost != ReportCost::Omit);
+    let cost_expr = table_cost_sql(cost);
     let group = group.sql();
     let period = group.period;
     let provider = group.provider;
@@ -306,7 +469,8 @@ fn query_grouped(
                 cached_input_tokens: nonnegative_u64(row, 8)?,
                 reasoning_output_tokens: nonnegative_u64(row, 9)?,
                 total_tokens: nonnegative_u64(row, 10)?,
-                cost_usd: row.get(11)?,
+                cost_unavailable: row.get::<_, Option<f64>>(11)?.is_none(),
+                cost_usd: row.get::<_, Option<f64>>(11)?.unwrap_or_default(),
                 request_count: nonnegative_u64(row, 12)?,
                 session_count: nonnegative_u64(row, 13)?,
             })
@@ -633,12 +797,6 @@ pub struct CostExplanation {
     pub assumptions: Vec<CostAssumption>,
 }
 
-struct PeriodAggregate {
-    row: AggregatedRow,
-    first_timestamp: DateTime<Utc>,
-    last_timestamp: DateTime<Utc>,
-}
-
 /// Query daily totals for heatmap and chart rendering.
 pub fn query_daily_totals(conn: &Connection, filter: &QueryFilter) -> Result<Vec<DailyTotal>> {
     query_daily_totals_with_cost_requirement(conn, filter, true)
@@ -702,23 +860,10 @@ fn row_to_aggregated(row: &rusqlite::Row<'_>) -> rusqlite::Result<AggregatedRow>
         cached_input_tokens: row.get::<_, i64>(5).map(safe_u64)?,
         reasoning_output_tokens: row.get::<_, i64>(6).map(safe_u64)?,
         total_tokens: row.get::<_, i64>(7).map(safe_u64)?,
-        cost_usd: row.get(8)?,
+        cost_unavailable: row.get::<_, Option<f64>>(8)?.is_none(),
+        cost_usd: row.get::<_, Option<f64>>(8)?.unwrap_or_default(),
         request_count: row.get::<_, i64>(9).map(safe_u64)?,
         session_count: row.get::<_, i64>(10).map(safe_u64)?,
-    })
-}
-
-fn row_to_period_aggregate(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeriodAggregate> {
-    let first_timestamp: String = row.get(11)?;
-    let last_timestamp: String = row.get(12)?;
-    Ok(PeriodAggregate {
-        row: row_to_aggregated(row)?,
-        first_timestamp: parse_canonical_utc_rfc3339(&first_timestamp).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
-        })?,
-        last_timestamp: parse_canonical_utc_rfc3339(&last_timestamp).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Text, Box::new(e))
-        })?,
     })
 }
 
@@ -738,6 +883,20 @@ fn cost_aggregate_sql(cost_required: bool) -> String {
     "COALESCE(SUM(component_cost.cost_usd), 0.0)".into()
 }
 
+fn table_cost_sql(cost: ReportCost) -> String {
+    if cost == ReportCost::IfAvailable {
+        return "CASE WHEN MIN(component_cost.status = 'priced') THEN SUM(component_cost.cost_usd) END".into();
+    }
+    cost_aggregate_sql(cost == ReportCost::Required)
+}
+
+fn validate_report_cost(conn: &Connection, filter: &QueryFilter, cost: ReportCost) -> Result<()> {
+    if cost != ReportCost::Omit {
+        validate_cost_cache(conn, filter, cost == ReportCost::IfAvailable)?;
+    }
+    Ok(())
+}
+
 fn validate_pricing_if_required(
     conn: &Connection,
     filter: &QueryFilter,
@@ -751,6 +910,19 @@ fn validate_pricing_if_required(
 }
 
 fn validate_materialized_pricing(conn: &Connection, filter: &QueryFilter) -> Result<()> {
+    validate_cost_cache(conn, filter, false)
+}
+
+fn validate_cost_cache(
+    conn: &Connection,
+    filter: &QueryFilter,
+    allow_missing_rate: bool,
+) -> Result<()> {
+    let valid_status = if allow_missing_rate {
+        "IN ('priced', 'missing')"
+    } else {
+        "= 'priced'"
+    };
     let components_dirty: bool = conn.query_row(
         "SELECT billing_components_dirty != 0 FROM integrity_state WHERE id = 1",
         [],
@@ -789,7 +961,7 @@ fn validate_materialized_pricing(conn: &Connection, filter: &QueryFilter) -> Res
          JOIN pricing_state materialized_state ON materialized_state.provider = token_usage.provider
          WHERE 1=1 {where_clause}
            AND (component_cost.usage_id IS NULL
-                OR component_cost.status != 'priced'
+                OR NOT (component_cost.status {valid_status})
                 OR component_cost.pricing_generation != materialized_state.generation)
          LIMIT 1"
     );
@@ -969,37 +1141,40 @@ fn validate_category_coverage(
 
 // -- Gap filling --
 
-fn fill_gaps(
+/// Include the preceding UTC day so a local bucket keeps both occurrences during a clock rollback.
+fn window_lower_bound(period: TimePeriod, timezone: ReportTimeZone, label: &str) -> Result<String> {
+    let day = match period {
+        TimePeriod::Monthly => format!("{label}-01"),
+        TimePeriod::Yearly => format!("{label}-01-01"),
+        _ => label.split(' ').next().unwrap_or(label).to_owned(),
+    };
+    let day = NaiveDate::parse_from_str(&day, "%Y-%m-%d")?;
+    let lower = if timezone == ReportTimeZone::Local {
+        day.pred_opt().unwrap_or(day)
+    } else {
+        day
+    };
+    Ok(lower.to_string())
+}
+
+fn period_labels(
     conn: &Connection,
     period: TimePeriod,
     timezone: ReportTimeZone,
-    rows: Vec<PeriodAggregate>,
-) -> Result<Vec<AggregatedRow>> {
+    first: &str,
+    last: &str,
+    limit: usize,
+) -> Result<Vec<String>> {
+    let first = parse_canonical_utc_rfc3339(first)?;
+    let last = parse_canonical_utc_rfc3339(last)?;
     if timezone == ReportTimeZone::Local
-        && matches!(period, TimePeriod::FiveMinutes | TimePeriod::Hourly)
+        && matches!(period, TimePeriod::Hourly | TimePeriod::FiveMinutes)
     {
-        return fill_subdaily_local_gaps(conn, period, rows);
+        return local_subdaily_labels(conn, period, first, last, limit);
     }
-
-    Ok(fill_naive_gaps(
-        period,
-        rows.into_iter().map(|row| row.row).collect(),
-    ))
-}
-
-fn fill_naive_gaps(period: TimePeriod, rows: Vec<AggregatedRow>) -> Vec<AggregatedRow> {
-    if rows.len() < 2 {
-        return rows;
-    }
-
-    let mut by_label: HashMap<String, AggregatedRow> = HashMap::new();
-    for row in &rows {
-        by_label.insert(row.period.clone(), row.clone());
-    }
-
-    let first = &rows[0].period;
-    let last = &rows[rows.len() - 1].period;
-
+    let first = period_label_for_utc(conn, period, timezone, first)?;
+    let last = period_label_for_utc(conn, period, timezone, last)?;
+    let (first, last) = (first.as_str(), last.as_str());
     let labels = match period {
         TimePeriod::FiveMinutes => generate_time_labels(
             first,
@@ -1007,6 +1182,7 @@ fn fill_naive_gaps(period: TimePeriod, rows: Vec<AggregatedRow>) -> Vec<Aggregat
             "%Y-%m-%d %H:%M",
             TimeDelta::minutes(5),
             "%Y-%m-%d %H:%M",
+            limit,
         ),
         TimePeriod::Hourly => generate_time_labels(
             first,
@@ -1014,94 +1190,64 @@ fn fill_naive_gaps(period: TimePeriod, rows: Vec<AggregatedRow>) -> Vec<Aggregat
             "%Y-%m-%d %H:%M",
             TimeDelta::hours(1),
             "%Y-%m-%d %H:00",
+            limit,
         ),
-        TimePeriod::Daily => {
-            generate_time_labels(first, last, "%Y-%m-%d", TimeDelta::days(1), "%Y-%m-%d")
-        }
-        TimePeriod::Monthly => generate_monthly_labels(first, last),
-        TimePeriod::Yearly => return rows,
+        TimePeriod::Daily => generate_time_labels(
+            first,
+            last,
+            "%Y-%m-%d",
+            TimeDelta::days(1),
+            "%Y-%m-%d",
+            limit,
+        ),
+        TimePeriod::Monthly => generate_monthly_labels(first, last, limit),
+        TimePeriod::Yearly => unreachable!("yearly reports omit empty years"),
     };
-
-    let Some(labels) = labels else { return rows };
-
-    labels
-        .into_iter()
-        .map(|label| {
-            by_label.remove(&label).unwrap_or(AggregatedRow {
-                period: label,
-                ..Default::default()
-            })
-        })
-        .collect()
+    labels.ok_or_else(|| anyhow::anyhow!("invalid {period} bucket range {first} to {last}"))
 }
 
-fn fill_subdaily_local_gaps(
+fn local_subdaily_labels(
     conn: &Connection,
     period: TimePeriod,
-    rows: Vec<PeriodAggregate>,
-) -> Result<Vec<AggregatedRow>> {
-    if rows.len() < 2 {
-        return Ok(rows.into_iter().map(|row| row.row).collect());
+    first_timestamp: DateTime<Utc>,
+    last_timestamp: DateTime<Utc>,
+    limit: usize,
+) -> Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
     }
-
-    let first_timestamp = rows
-        .iter()
-        .map(|row| row.first_timestamp)
-        .min()
-        .expect("non-empty rows have a first timestamp");
-    let last_timestamp = rows
-        .iter()
-        .map(|row| row.last_timestamp)
-        .max()
-        .expect("non-empty rows have a last timestamp");
-
-    let mut by_label: HashMap<String, AggregatedRow> = rows
-        .into_iter()
-        .map(|aggregate| (aggregate.row.period.clone(), aggregate.row))
-        .collect();
-    let step = match period {
-        TimePeriod::FiveMinutes => TimeDelta::minutes(5),
-        TimePeriod::Hourly => TimeDelta::hours(1),
-        _ => return Ok(by_label.into_values().collect()),
-    };
-
-    let mut labels = Vec::new();
-    let mut seen = HashSet::new();
-    let mut current = floor_utc_for_period(first_timestamp, period);
-    let end = floor_utc_for_period(last_timestamp, period);
-    while current <= end {
+    // Step from the actual endpoint. Whole UTC hours do not align with local
+    // hour boundaries in time zones such as Asia/Kolkata. Five-minute steps
+    // also cover half-hour daylight-saving transitions.
+    let step = TimeDelta::minutes(5);
+    let mut current = last_timestamp;
+    let mut first_seen = HashMap::new();
+    let mut stop = first_timestamp;
+    loop {
         let label = period_label_for_utc(conn, period, ReportTimeZone::Local, current)?;
-        if seen.insert(label.clone()) {
-            labels.push(label);
+        let previous = first_seen.insert(label, current);
+        if previous.is_none() && first_seen.len() == limit {
+            // A clock rollback can repeat buckets. Include their first occurrence
+            // before ordering the suffix. UTC offsets are each less than a day.
+            stop = stop.max(
+                current
+                    .checked_sub_signed(TimeDelta::days(2))
+                    .unwrap_or(stop),
+            );
         }
-        current += step;
+        if current <= stop {
+            break;
+        }
+        current = (current - step).max(stop);
     }
-
+    let mut labels: Vec<_> = first_seen.into_iter().collect();
+    labels.sort_unstable_by_key(|(_, instant)| *instant);
+    let skip = labels.len().saturating_sub(limit);
     Ok(labels
         .into_iter()
-        .map(|label| {
-            by_label.remove(&label).unwrap_or(AggregatedRow {
-                period: label,
-                ..Default::default()
-            })
-        })
+        .skip(skip)
+        .map(|(label, _)| label)
         .collect())
-}
-
-fn floor_utc_for_period(timestamp: DateTime<Utc>, period: TimePeriod) -> DateTime<Utc> {
-    let timestamp = timestamp
-        .with_second(0)
-        .and_then(|dt| dt.with_nanosecond(0))
-        .expect("valid timestamp second/nanosecond floor");
-    match period {
-        TimePeriod::FiveMinutes => timestamp
-            .with_minute((timestamp.minute() / 5) * 5)
-            .expect("valid timestamp 5-minute floor"),
-        TimePeriod::Hourly => timestamp
-            .with_minute(0)
-            .expect("valid timestamp hourly floor"),
-        TimePeriod::Daily | TimePeriod::Monthly | TimePeriod::Yearly => timestamp,
-    }
 }
 
 fn period_label_for_utc(
@@ -1111,11 +1257,9 @@ fn period_label_for_utc(
     timestamp: DateTime<Utc>,
 ) -> Result<String> {
     let expr = period.sql_group_expr(timezone).replace("timestamp", "?1");
-    Ok(conn.query_row(
-        &format!("SELECT {expr}"),
-        [format_utc_rfc3339(timestamp)],
-        |row| row.get(0),
-    )?)
+    Ok(conn
+        .prepare_cached(&format!("SELECT {expr}"))?
+        .query_row([format_utc_rfc3339(timestamp)], |row| row.get(0))?)
 }
 
 /// Generate gap-filling labels for sub-daily and daily periods.
@@ -1126,6 +1270,7 @@ fn generate_time_labels(
     parse_fmt: &str,
     delta: TimeDelta,
     out_fmt: &str,
+    limit: usize,
 ) -> Option<Vec<String>> {
     let parse = |s: &str| -> Option<NaiveDateTime> {
         NaiveDateTime::parse_from_str(s, parse_fmt)
@@ -1139,27 +1284,31 @@ fn generate_time_labels(
     let start = parse(first)?;
     let end = parse(last)?;
     let mut labels = Vec::new();
-    let mut current = start;
-    while current <= end {
+    let mut current = end;
+    while current >= start && labels.len() < limit {
         labels.push(current.format(out_fmt).to_string());
-        current += delta;
+        let Some(previous) = current.checked_sub_signed(delta) else {
+            break;
+        };
+        current = previous;
     }
+    labels.reverse();
     Some(labels)
 }
 
-fn generate_monthly_labels(first: &str, last: &str) -> Option<Vec<String>> {
+fn generate_monthly_labels(first: &str, last: &str, limit: usize) -> Option<Vec<String>> {
     let start = NaiveDate::parse_from_str(&format!("{first}-01"), "%Y-%m-%d").ok()?;
     let end = NaiveDate::parse_from_str(&format!("{last}-01"), "%Y-%m-%d").ok()?;
     let mut labels = Vec::new();
-    let mut current = start;
-    while current <= end {
+    let mut current = end;
+    while current >= start && labels.len() < limit {
         labels.push(current.format("%Y-%m").to_string());
-        current = if current.month() == 12 {
-            NaiveDate::from_ymd_opt(current.year() + 1, 1, 1)?
-        } else {
-            NaiveDate::from_ymd_opt(current.year(), current.month() + 1, 1)?
+        let Some(previous) = current.checked_sub_months(chrono::Months::new(1)) else {
+            break;
         };
+        current = previous;
     }
+    labels.reverse();
     Some(labels)
 }
 

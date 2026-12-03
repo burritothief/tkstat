@@ -4,6 +4,14 @@ mod support;
 use std::process::Command;
 use support::*;
 
+// Existing databases keep their local catalogs on open, including empty catalogs.
+fn existing_unseeded_database(path: &Path) -> Database {
+    let conn = Connection::open(path).unwrap();
+    tkstat::db::schema::run_migrations(&conn).unwrap();
+    drop(conn);
+    Database::open(path).unwrap()
+}
+
 #[test]
 fn test_stderr_field_value_matches_provider_exactly() {
     let stderr = "missing pricing coverage for provider=claude-code, model=m, category=input, usage range a to b";
@@ -16,6 +24,7 @@ fn test_pricing_failure_without_seed_then_seed_remediates_json_report() {
     let root = temp_root("pricing-failure-remediation-json");
     let projects = make_claude_corpus_fixture(&root);
     let db = root.join("tkstat.db");
+    drop(existing_unseeded_database(&db));
     let report_args = [
         "--provider",
         "claude-code",
@@ -383,6 +392,7 @@ fn test_token_only_reports_do_not_require_pricing_but_cost_reports_do() {
     let root = temp_root("token-only-without-pricing");
     let projects = make_claude_corpus_fixture(&root);
     let db = root.join("tkstat.db");
+    drop(existing_unseeded_database(&db));
     let base = [
         "--provider",
         "claude",
@@ -465,7 +475,6 @@ fn test_token_only_reports_do_not_require_pricing_but_cost_reports_do() {
     }
 
     for output in [
-        run_tkstat(&root, base.into_iter().chain(["-d"])),
         run_tkstat(&root, base.into_iter().chain(["--columns", "cost", "-d"])),
         run_tkstat(
             &root,
@@ -488,7 +497,7 @@ fn test_cost_report_missing_component_modifier_writes_no_json_or_table_stdout() 
     let projects = root.join("empty-projects");
     fs::create_dir_all(&projects).unwrap();
     let db = root.join("tkstat.db");
-    let database = Database::open(&db).unwrap();
+    let database = existing_unseeded_database(&db);
     database
         .insert_pricing_interval(&PricingInterval::usd(
             tkstat::domain::provider::ProviderId::ClaudeCode,
@@ -546,6 +555,8 @@ fn test_cost_report_missing_component_modifier_writes_no_json_or_table_stdout() 
             projects.to_str().unwrap(),
             "--provider",
             "claude-code",
+            "--columns",
+            "total,cost",
             "-d",
         ],
     );
@@ -569,7 +580,7 @@ fn test_cost_report_overlapping_component_prices_writes_no_csv_stdout() {
     let projects = root.join("empty-projects");
     fs::create_dir_all(&projects).unwrap();
     let db = root.join("tkstat.db");
-    let database = Database::open(&db).unwrap();
+    let database = existing_unseeded_database(&db);
     for (from, rate) in [
         ("2026-01-01T00:00:00Z", 10.0),
         ("2026-02-01T00:00:00Z", 20.0),
@@ -895,7 +906,7 @@ fn test_pricing_audit_json_reports_machine_readable_freshness_findings() {
     let projects = root.join("empty-projects");
     fs::create_dir_all(&projects).unwrap();
     let db = root.join("tkstat.db");
-    let database = Database::open(&db).unwrap();
+    let database = existing_unseeded_database(&db);
     let mut interval = PricingInterval::usd(
         tkstat::domain::provider::ProviderId::ClaudeCode,
         "claude-opus-4-6",
@@ -959,7 +970,7 @@ fn test_cost_reports_do_not_fail_for_source_quality_warnings() {
     let projects = root.join("empty-projects");
     fs::create_dir_all(&projects).unwrap();
     let db = root.join("tkstat.db");
-    let database = Database::open(&db).unwrap();
+    let database = existing_unseeded_database(&db);
     let interval = PricingInterval::usd(
         tkstat::domain::provider::ProviderId::ClaudeCode,
         "claude-opus-4-6",

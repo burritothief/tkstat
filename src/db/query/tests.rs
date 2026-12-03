@@ -809,6 +809,7 @@ fn test_gap_fill_daily_labels() {
         "%Y-%m-%d",
         TimeDelta::days(1),
         "%Y-%m-%d",
+        usize::MAX,
     )
     .unwrap();
     assert_eq!(labels.len(), 5);
@@ -824,6 +825,7 @@ fn test_gap_fill_hourly_labels() {
         "%Y-%m-%d %H:%M",
         TimeDelta::hours(1),
         "%Y-%m-%d %H:00",
+        usize::MAX,
     )
     .unwrap();
     assert_eq!(labels.len(), 5);
@@ -837,6 +839,7 @@ fn test_gap_fill_5min_labels() {
         "%Y-%m-%d %H:%M",
         TimeDelta::minutes(5),
         "%Y-%m-%d %H:%M",
+        usize::MAX,
     )
     .unwrap();
     assert_eq!(labels.len(), 5);
@@ -845,30 +848,23 @@ fn test_gap_fill_5min_labels() {
 
 #[test]
 fn test_gap_fill_monthly_labels() {
-    let labels = generate_monthly_labels("2026-01", "2026-04").unwrap();
+    let labels = generate_monthly_labels("2026-01", "2026-04", usize::MAX).unwrap();
     assert_eq!(labels.len(), 4);
 }
 
 #[test]
-fn test_gap_fill_inserts_zero_rows() {
-    let rows = vec![
-        AggregatedRow {
-            period: "2026-04-01".into(),
-            request_count: 5,
-            total_tokens: 100,
-            ..Default::default()
-        },
-        AggregatedRow {
-            period: "2026-04-03".into(),
-            request_count: 3,
-            total_tokens: 200,
-            ..Default::default()
-        },
-    ];
-    let filled = fill_naive_gaps(TimePeriod::Daily, rows);
-    assert_eq!(filled.len(), 3);
-    assert_eq!(filled[1].period, "2026-04-02");
-    assert_eq!(filled[1].request_count, 0);
+fn test_period_labels_include_only_requested_suffix() {
+    let conn = Connection::open_in_memory().unwrap();
+    let labels = period_labels(
+        &conn,
+        TimePeriod::Daily,
+        ReportTimeZone::Utc,
+        "2026-04-01T00:00:00+00:00",
+        "2026-04-03T00:00:00+00:00",
+        2,
+    )
+    .unwrap();
+    assert_eq!(labels, ["2026-04-02", "2026-04-03"]);
 }
 
 #[test]
@@ -1873,4 +1869,24 @@ fn test_seed_pricing_covers_observed_claude_opus_cache_creation_usage() {
     assert_eq!(summary.request_count, 1);
     assert_eq!(summary.cache_creation_tokens, 100);
     assert!(summary.cost_usd > 0.0);
+}
+
+#[test]
+fn local_hourly_suffix_includes_the_latest_bucket_in_a_half_hour_zone() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::db::local_time::register_local_bucket_function_for_timezone(
+        &conn,
+        chrono_tz::Asia::Kolkata,
+    )
+    .unwrap();
+    let labels = period_labels(
+        &conn,
+        TimePeriod::Hourly,
+        ReportTimeZone::Local,
+        "2024-01-01T00:00:00+00:00",
+        "2026-01-01T00:40:00+00:00",
+        2,
+    )
+    .unwrap();
+    assert_eq!(labels, ["2026-01-01 05:00", "2026-01-01 06:00"]);
 }

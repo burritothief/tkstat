@@ -112,6 +112,8 @@ pub struct AggregatedRow {
     pub reasoning_output_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    #[serde(skip)]
+    pub cost_unavailable: bool,
     pub request_count: u64,
     pub session_count: u64,
 }
@@ -134,6 +136,7 @@ impl AggregatedRow {
             total.cached_input_tokens += r.cached_input_tokens;
             total.reasoning_output_tokens += r.reasoning_output_tokens;
             total.total_tokens += r.total_tokens;
+            total.cost_unavailable |= r.cost_unavailable;
             total.cost_usd += r.cost_usd;
             total.request_count += r.request_count;
             total.session_count += r.session_count;

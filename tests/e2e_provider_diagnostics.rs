@@ -499,7 +499,7 @@ fn test_ingestion_warning_for_missing_selected_provider_keeps_json_stdout_clean(
     let json = parse_stdout_json(&output);
     assert_eq!(json.as_array().unwrap().len(), 0);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("claude-code source path is not configured"));
+    assert!(stderr.contains("claude-code source path is missing"));
     assert!(stderr.contains("no usage records found"));
     assert!(!String::from_utf8_lossy(&output.stdout).contains("tkstat warning"));
 

@@ -321,6 +321,22 @@ fn apply_pricing_snapshot(
     snapshot: &PricingSnapshot,
     mode: ApplyMode,
 ) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let changed = apply_in_transaction(&tx, snapshot, mode)?;
+    tx.commit()?;
+    Ok(changed)
+}
+
+pub(crate) fn seed_new_database(tx: &Connection) -> Result<()> {
+    apply_in_transaction(tx, &bundled_pricing_snapshot()?, ApplyMode::Seed)?;
+    Ok(())
+}
+
+fn apply_in_transaction(
+    tx: &Connection,
+    snapshot: &PricingSnapshot,
+    mode: ApplyMode,
+) -> Result<usize> {
     for source in &snapshot.sources {
         validate_source_metadata(source)?;
     }
@@ -328,9 +344,8 @@ fn apply_pricing_snapshot(
         validate_interval(interval)?;
     }
 
-    let tx = conn.unchecked_transaction()?;
     for source in &snapshot.sources {
-        upsert_source_metadata(&tx, source)?;
+        upsert_source_metadata(tx, source)?;
     }
     let mut changed = 0;
     for interval in &snapshot.intervals {
@@ -360,14 +375,13 @@ fn apply_pricing_snapshot(
                 if exists {
                     0
                 } else {
-                    usize::from(insert_interval_if_missing(&tx, interval)?)
+                    usize::from(insert_interval_if_missing(tx, interval)?)
                 }
             }
-            ApplyMode::Refresh => upsert_current_interval(&tx, interval)?,
+            ApplyMode::Refresh => upsert_current_interval(tx, interval)?,
         };
     }
-    crate::db::cost::reprice_dirty_usage(&tx)?;
-    tx.commit()?;
+    crate::db::cost::reprice_dirty_usage(tx)?;
     Ok(changed)
 }
 

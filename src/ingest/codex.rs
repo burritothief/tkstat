@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -39,8 +39,8 @@ struct CodexUsage {
     reasoning_output_tokens: u64,
 }
 
-#[derive(Debug, Default)]
-struct CodexSessionState {
+#[derive(Debug, Default, Clone, serde::Serialize, Deserialize)]
+pub struct CodexSessionState {
     session_id: Option<String>,
     cwd: Option<String>,
     model_id: Option<String>,
@@ -50,36 +50,40 @@ struct CodexSessionState {
 /// Walk a Codex home directory and find session JSONL files.
 pub fn discover_session_files(codex_home: &Path) -> Result<Vec<SourceFile>> {
     let sessions_dir = codex_home.join("sessions");
-    if !sessions_dir.is_dir() {
+    if !sessions_dir
+        .try_exists()
+        .with_context(|| format!("checking {}", sessions_dir.display()))?
+    {
         return Ok(Vec::new());
     }
+    anyhow::ensure!(
+        sessions_dir.is_dir(),
+        "expected a directory at {}",
+        sessions_dir.display()
+    );
 
     let mut files = Vec::new();
-    for entry in WalkDir::new(&sessions_dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in WalkDir::new(&sessions_dir).follow_links(false) {
+        let entry = entry?;
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "jsonl")
-            && let Some(file) = source_file(path)
-        {
-            files.push(file);
+        if path.extension().is_some_and(|e| e == "jsonl") {
+            files.push(
+                source_file(path)
+                    .with_context(|| format!("reading metadata for {}", path.display()))?,
+            );
         }
     }
     Ok(files)
 }
 
-fn source_file(path: &Path) -> Option<SourceFile> {
-    let meta = std::fs::metadata(path).ok()?;
+fn source_file(path: &Path) -> Result<SourceFile> {
+    let meta = std::fs::metadata(path)?;
     let mtime_secs = meta
-        .modified()
-        .ok()?
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()?
+        .modified()?
+        .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs() as i64;
 
-    Some(SourceFile {
+    Ok(SourceFile {
         path: path.to_path_buf(),
         project_name: "unknown".into(),
         is_subagent: false,
@@ -96,9 +100,24 @@ pub fn parse_session_file(path: &Path, offset: u64, file_info: &SourceFile) -> R
     Ok(parse_session_bytes_incremental(&buf, offset, file_info))
 }
 
+pub(super) fn resume_session_file(
+    file_info: &SourceFile,
+    offset: u64,
+    state: CodexSessionState,
+) -> Result<ParsedFile> {
+    let mut file = File::open(&file_info.path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let end = jsonl::safe_prefix_len::<CodexEntry>(&bytes);
+    let mut parsed = parse_session_lines(&bytes[..end], 0, file_info, state);
+    parsed.safe_byte_offset += offset;
+    Ok(parsed)
+}
+
 /// Parse raw Codex JSONL bytes into token records.
 pub fn parse_session_bytes(bytes: &[u8], file_info: &SourceFile) -> Vec<TokenRecord> {
-    parse_session_lines(bytes, 0, file_info).records
+    parse_session_lines(bytes, 0, file_info, CodexSessionState::default()).records
 }
 
 /// Parse Codex JSONL bytes while preserving a trailing incomplete line.
@@ -108,11 +127,20 @@ pub fn parse_session_bytes_incremental(
     file_info: &SourceFile,
 ) -> ParsedFile {
     let safe_len = jsonl::safe_prefix_len::<CodexEntry>(bytes);
-    parse_session_lines(&bytes[..safe_len], emit_after_offset, file_info)
+    parse_session_lines(
+        &bytes[..safe_len],
+        emit_after_offset,
+        file_info,
+        CodexSessionState::default(),
+    )
 }
 
-fn parse_session_lines(bytes: &[u8], emit_after_offset: u64, file_info: &SourceFile) -> ParsedFile {
-    let mut state = CodexSessionState::default();
+fn parse_session_lines(
+    bytes: &[u8],
+    emit_after_offset: u64,
+    file_info: &SourceFile,
+    mut state: CodexSessionState,
+) -> ParsedFile {
     let mut seen: HashMap<String, TokenRecord> = HashMap::new();
     let mut line_start = 0usize;
     let mut parse_errors = 0;
@@ -148,6 +176,7 @@ fn parse_session_lines(bytes: &[u8], emit_after_offset: u64, file_info: &SourceF
 
     ParsedFile {
         records: seen.into_values().collect(),
+        parser_context: Some(state),
         safe_byte_offset: bytes.len() as u64,
         parse_errors,
     }

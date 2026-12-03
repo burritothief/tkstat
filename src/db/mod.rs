@@ -24,6 +24,7 @@ pub struct FileState {
     pub size_bytes: i64,
     pub mtime_secs: i64,
     pub last_byte_offset: i64,
+    pub parser_context: Option<String>,
 }
 
 /// Wrapper around a SQLite connection with domain-specific methods.
@@ -38,7 +39,8 @@ impl Database {
         }
         let conn = Connection::open(path)?;
         let db = Self { conn };
-        db.init()?;
+        local_time::register_local_bucket_function(&db.conn)?;
+        schema::migrate(&db.conn, true)?;
         Ok(db)
     }
 
@@ -87,7 +89,7 @@ impl Database {
     pub fn get_file_state(&self, provider: ProviderId, path: &Path) -> Result<Option<FileState>> {
         let path_str = path.to_string_lossy();
         let mut stmt = self.conn.prepare_cached(
-            "SELECT size_bytes, mtime_secs, last_byte_offset FROM file_state WHERE provider = ?1 AND path = ?2",
+            "SELECT size_bytes, mtime_secs, last_byte_offset, parser_context FROM file_state WHERE provider = ?1 AND path = ?2",
         )?;
         let mut rows = stmt.query_map(
             rusqlite::params![provider.as_str(), path_str.as_ref()],
@@ -96,6 +98,7 @@ impl Database {
                     size_bytes: row.get(0)?,
                     mtime_secs: row.get(1)?,
                     last_byte_offset: row.get(2)?,
+                    parser_context: row.get(3)?,
                 })
             },
         )?;
@@ -108,7 +111,7 @@ impl Database {
 
     pub fn get_file_states(&self, provider: ProviderId) -> Result<HashMap<PathBuf, FileState>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT path, size_bytes, mtime_secs, last_byte_offset
+            "SELECT path, size_bytes, mtime_secs, last_byte_offset, parser_context
              FROM file_state WHERE provider = ?1",
         )?;
         let rows = stmt.query_map([provider.as_str()], |row| {
@@ -118,6 +121,7 @@ impl Database {
                     size_bytes: row.get(1)?,
                     mtime_secs: row.get(2)?,
                     last_byte_offset: row.get(3)?,
+                    parser_context: row.get(4)?,
                 },
             ))
         })?;
@@ -132,36 +136,57 @@ impl Database {
         mtime_secs: i64,
         last_byte_offset: u64,
     ) -> Result<()> {
+        self.save_checkpoint(
+            provider,
+            path,
+            size_bytes,
+            mtime_secs,
+            last_byte_offset,
+            None,
+        )
+    }
+
+    pub(crate) fn save_checkpoint(
+        &self,
+        provider: ProviderId,
+        path: &Path,
+        size_bytes: u64,
+        mtime_secs: i64,
+        last_byte_offset: u64,
+        parser_context: Option<&str>,
+    ) -> Result<()> {
         let size_bytes = u64_to_sql_i64("size_bytes", size_bytes)?;
         let last_byte_offset = u64_to_sql_i64("last_byte_offset", last_byte_offset)?;
         self.conn.execute(
             "INSERT INTO file_state
-                (provider, path, size_bytes, mtime_secs, last_byte_offset, last_ingested_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))
+                (provider, path, size_bytes, mtime_secs, last_byte_offset, last_ingested_at, parser_context)
+             VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), ?6)
              ON CONFLICT(provider, path) DO UPDATE SET
                 size_bytes = excluded.size_bytes,
                 mtime_secs = excluded.mtime_secs,
                 last_byte_offset = excluded.last_byte_offset,
-                last_ingested_at = excluded.last_ingested_at",
+                parser_context = excluded.parser_context, last_ingested_at = excluded.last_ingested_at",
             rusqlite::params![
                 provider.as_str(),
                 path.to_string_lossy().as_ref(),
                 size_bytes,
                 mtime_secs,
-                last_byte_offset,
+                last_byte_offset, parser_context,
             ],
         )?;
         Ok(())
     }
 
     pub fn reset(&self) -> Result<()> {
-        self.conn.execute_batch(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
             "DELETE FROM usage_costs;
              DELETE FROM usage_billing_components;
              DELETE FROM token_usage;
              DELETE FROM file_state;
              UPDATE integrity_state SET billing_components_dirty = 0 WHERE id = 1;",
         )?;
+        tx.commit()?;
         Ok(())
     }
 }

@@ -10,6 +10,7 @@ pub fn render_table(
     provider_label: &str,
     period_name: &str,
     rows: &[AggregatedRow],
+    total: &AggregatedRow,
     columns: &[Column],
     filter_desc: Option<&str>,
 ) -> String {
@@ -21,8 +22,7 @@ pub fn render_table(
         );
     }
 
-    let total = AggregatedRow::sum(rows);
-    let col_widths = compute_col_widths(columns, rows, &total);
+    let col_widths = compute_col_widths(columns, rows, total);
     let period_width = compute_period_width(rows);
 
     let mut out = render::header(provider_label, period_name, filter_desc);
@@ -70,7 +70,7 @@ pub fn render_table(
     out.push_str(&sep);
     out.push_str(&format_data_row(
         "total",
-        &total,
+        total,
         columns,
         &col_widths,
         period_width,
@@ -171,6 +171,22 @@ fn split_period_label(label: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn render_table(
+        provider: &str,
+        title: &str,
+        rows: &[AggregatedRow],
+        columns: &[Column],
+        filter: Option<&str>,
+    ) -> String {
+        super::render_table(
+            provider,
+            title,
+            rows,
+            &AggregatedRow::sum(rows),
+            columns,
+            filter,
+        )
+    }
     use crate::render::columns::default_columns;
 
     fn sample_rows() -> Vec<AggregatedRow> {
